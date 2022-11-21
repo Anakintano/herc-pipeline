@@ -175,6 +175,50 @@ script or executable which runs your desired commands. We provide the
 [rclone_complex](rclone_complex) script as a starting point.
 
 
+### Interrupting the rclone_backup.service
+To minimize the time spent performing backups, the default 
+`rclone_backup.service` file is aggressive about using all available system 
+resources . This can lead to performance issues when you need to also run 
+`rclone` for other transfers on the host system (e.g. when using the 
+[CopyTool](../copy_tool) utility). The following sections describe how to 
+manually stop the backup service depending on whether it's running in the 
+current user account or in a separate account.
+
+
+#### Same user account
+When running `CopyTool` or `rclone` using the same user account which runs the 
+backup service, a running backup can be stopped using `systemctl`:
+
+```bash
+systemctl --user stop rclone_backup.service
+```
+
+This will cancel the currently running job, **but other jobs will still be 
+triggered by the backup timer**. To prevent other backup jobs from being 
+scheduled, you must also stop the backup timer:
+
+```bash
+systemctl --user stop rclone_backup.timer
+```
+
+Note that the provided [rclone_complex](rclone_complex) script will 
+automatically exit if an instance of `rclone` is already running on the system. 
+In this circumstance, it is generally safe to leave the timer running. To make 
+sure the backup job doesn't restart, first start the second `rclone` process and 
+then run `systemctl --user stop rclone_backup.service`. Since the timer is 
+still running, the backup service will automatically resume on the first timer 
+event after all other `rclone` instances exit.
+
+
+#### Separate user account
+The backup service must be stopped by the user account which is running the 
+service. However, all system administrators can stop the service using superuser
+privileges. See the [service helper scripts](backup-helpers/) for an example of 
+how to accomplish this. Note that these scripts can be used with the `CopyTool` 
+prescript feature in order to stop the backup service before starting the copy 
+queue.
+
+
 ## Installing the automatic shutdown service
 
 1. Install the systemd poweroff timer:
