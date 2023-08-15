@@ -2,26 +2,30 @@
 
 #SBATCH -A col_seales_uksr
 #SBATCH --mail-type=END
-#SBATCH --job-name=pgs-recon
-#SBATCH --output=pgs-recon_%A_out.txt
+#SBATCH --job-name=pipeline-recon
+#SBATCH --output=logs/pipeline-recon_%A_out.txt
 #SBATCH --time=1-00:00:00
 
 # Make rclone available on the container and tell system where to look
 #SBATCH --export=SINGULARITY_BIND='/share/singularity/bin',SINGULARITYENV_PREPEND_PATH='/share/singularity/bin'
 
+# Exit if any command fails
+set -e
+
+# Set up log dir
+if [[ ! -z "${SBATCH_OUTPUT}" ]]; then
+  log_dir=$(dirname "${SBATCH_OUTPUT}")
+  [[ "${dir_name}" != "." ]] && mkdir -p "${dir_name}"
+fi
+
 if [[ $# -lt 1 ]]; then
-    echo "Usage: submit_recon_pipeline.sh <dtn_path_to_input_folder> <pgs-recon args>"
+    echo "Usage: submit_recon_pipeline.sh <dataset_path_to_input_folder> <pgs-recon args>"
     echo "  Path should be a path accessible from dtn."
     echo "  Example: submit_recon_pipeline.sh /mnt/gemini1-4/seales_uksr/herculaneum/Dailies/Preinterval/20211207_103351_7Dec2021_PHercPHerc1186Cr01_90d8c473"
     echo "Usage example with sbatch:"
-    echo "  sbatch -p SKY32M192_L --cpus-per-task=32 submit_single_recon.sh /mnt/gemini1-4/seales_uksr/herculaneum/Dailies/Preinterval/20211207_103351_7Dec2021_PHercPHerc1186Cr01_90d8c473"
-    echo "Usage example with env variables:"
-    echo "  sbatch --export ALL,PGS_EXPOSURE=1.5 submit_recon_pipeline.sh /mnt/gemini1-4/seales_uksr/herculaneum/Dailies/Preinterval/20211207_103351_7Dec2021_PHercPHerc1186Cr01_90d8c473"
+    echo "  sbatch -p CAC48M192_L --cpus-per-task=32 submit_recon_pipeline.sh /mnt/gemini1-4/seales_uksr/herculaneum/Dailies/Preinterval/20211207_103351_7Dec2021_PHercPHerc1186Cr01_90d8c473"
     exit 2
 fi
-
-# Exit if any command fails
-set -e
 
 # Check if "dtn" configured as ssh host
 if ! ssh dtn exit ; then
@@ -46,29 +50,28 @@ containers_dir="${PROJECT}/seales_uksr/containers"
 pgs_recon_container="${containers_dir}/pgs-recon.sif"
 registration_toolkit_container="${containers_dir}/registration-toolkit.sif"
 root_processing_dir="${PSCRATCH}/seales_uksr/herculaneum-processing"
-recon_config_file="${PGS_CONFIG:-"${PSCRATCH}/seales_uksr/dri-experiments-drive/2021-pgs-recon/configs/pgs-recon-import-global.txt"}"
-processed_dir="/mnt/gemini1-4/seales_uksr/herculaneum/Processed"
-
-# Convert options
-exposure=${PGS_EXPOSURE:-"2.5"}
-shadows=${PGS_SHADOWS:-"50"}
+recon_config_file="${PGS_CONFIG:-"${PROJECT}/seales_uksr/mellon-configs/pgs-recon-import-global.txt"}"
+processed_dir="${SCRATCH}/herculaneum/Processed/PGS/"
 
 # Generated options
-dtn_path="$1"
-job_name="$( basename "${dtn_path}" )"
-processed_job_name="${job_name}_processed_$(date +'%Y%m%d_%H%M%S')"
+dataset_path="$1"
+if [[ ! -z "$UBER_JOB_ID" ]]; then
+  uber_shared="${PSCRATCH}/seales_uksr/herculaneum-processing/shared/${UBER_JOB_ID}"
+  job_name="$(sed -n -E 's/NAME=(.*)/\1/p' "${uber_shared}")"
+else
+  job_name="$(basename "${dataset_path}")"
+fi
+processed_job_name="${job_name}_recon_$(date +'%Y%m%d_%H%M%S')"
 processed_job_dir="${root_processing_dir}/${processed_job_name}"
-
-# Copy data to LCC
-echo "Copying dataset to lcc"
-time rsync -a dtn:"${dtn_path%/}" "${root_processing_dir}/"
 
 # Convert raw images to JPG
 echo "Converting raw images to jpg"
 time singularity run --overlay pgs-recon.overlay "${pgs_recon_container}" \
-  pgs-convert -i "${root_processing_dir}/${job_name}" \
-  --exposure="${exposure}" --shadows="${shadows}" \
-  -o "${processed_job_dir}/jpg"
+  pgs-convert -i "${dataset_path}" \
+  --filter-cap 0 \
+  -o "${processed_job_dir}/jpg" \
+  -- -gamma=0.4545 -stretch=0.25,0.75 -shadows=60 -brightness-contrast=0.1,0.35 -sharpen
+echo
 
 # Run reconstruction
 echo "Starting reconstruction"
@@ -78,42 +81,66 @@ time singularity run --overlay pgs-recon.overlay "${pgs_recon_container}" \
   -o "${processed_job_dir}" \
   -n "${job_name}" \
   "${@:2}"
+echo
+
+# Remove ground plane
+echo "Removing ground plane"
+time singularity run --overlay pgs-recon.overlay "${pgs_recon_container}" \
+  pgs-remove-ground-plane \
+  -i "${processed_job_dir}/mvs/${job_name}.obj" \
+  -o "${processed_job_dir}/mvs/${job_name}_0_gp.obj" \
+  --scale 15
+echo
 
 # Reorder texture
 echo "Reordering mesh"
 time singularity run --overlay registration-toolkit.overlay "${registration_toolkit_container}" \
-  rt_reorder_texture -i "${processed_job_dir}/mvs/${job_name}.obj" \
-  -o "${processed_job_dir}/mvs/${job_name}_reordered.obj"
+  rt_reorder_texture \
+  -i "${processed_job_dir}/mvs/${job_name}_0_gp.obj" \
+  -o "${processed_job_dir}/mvs/${job_name}_1_re.obj"
+echo
 
 # Center mesh
 echo "Centering and scaling mesh"
 time singularity run --overlay pgs-recon.overlay "${pgs_recon_container}" \
   pgs-center \
-  -i "${processed_job_dir}/mvs/${job_name}_reordered.obj" \
+  -i "${processed_job_dir}/mvs/${job_name}_1_re.obj" \
+  --use-marker-dirs \
   -o "${processed_job_dir}/${job_name}_final.obj"
+echo
 
 # Copy out OpenMVS final output
 echo "Collecting results"
 cp "${processed_job_dir}/mvs/${job_name}.obj" \
-  "${processed_job_dir}/mvs/${job_name}.mtl" \
-  "${processed_job_dir}/mvs/${job_name}"_material_*.jpg \
-  "${processed_job_dir}/"
+   "${processed_job_dir}/mvs/${job_name}.mtl" \
+   "${processed_job_dir}/mvs/${job_name}"_material_*.jpg \
+   "${processed_job_dir}/"
+echo
 
 # Package the intermediate files (remove them as we go)
-time tar -cvzf "${processed_job_dir}/intermediate.tar.gz" \
+time tar -cvzf \
+  "${processed_job_dir}/intermediate.tar.gz" \
   "${processed_job_dir}/jpg" \
   "${processed_job_dir}/mvg" \
   "${processed_job_dir}/mvs" \
   "${processed_job_dir}/metadata.json" \
   $processed_job_dir/*.txt \
   --remove-files
+echo
 
 # Copy back to Gemini in Processed/ folder
 echo "Copying results to gemini"
-time rsync -a --remove-source-files "${processed_job_dir}" dtn:"${processed_dir}/"
+time rsync -a --remove-source-files "${processed_job_dir}" "${processed_dir}/"
+echo
 
 # Remove empty processing directory and copied raw files
 echo "Removing working directory"
-rm -rf "${processed_job_dir}" "${root_processing_dir}/${job_name}"
+rm -rf "${processed_job_dir}"
+echo
+
+# Write dataset name to uber config
+if [[ ! -z "${UBER_JOB_ID}" ]]; then
+  echo "PGS=${processed_job_name}" >> "${PSCRATCH}/seales_uksr/herculaneum-processing/shared/${UBER_JOB_ID}"
+fi
 
 echo "Done."
