@@ -36,17 +36,17 @@ echo "Starting job: ${job_name} (${UBER_JOB_ID})"
 echo "NAME=${job_name}" >> "${PSCRATCH}/seales_uksr/herculaneum-processing/shared/${UBER_JOB_ID}"
 
 # Queue 3D recon job
-pgs_id=$(sbatch --export=UBER_JOB_ID --job-name=${UBER_JOB_ID}-recon --output="${log_dir}/%x.%j.out.txt" --cpus-per-task=32 --mem=0 --time=12:00:00 submit_recon_pipeline.sh "$1")
+pgs_id=$(sbatch --export=ALL,UBER_JOB_ID --job-name=${UBER_JOB_ID}-recon --output="${log_dir}/%x.%j.out.txt" --cpus-per-task=32 --mem=0 --time=12:00:00 submit_recon_pipeline.sh "$1")
 pgs_id=$(get_slurm_id "${pgs_id}")
 echo "Submitted ${UBER_JOB_ID}-recon job: ${pgs_id}"
 
 # Queue spectral enhancement job
-spec_id=$(sbatch --export=UBER_JOB_ID --job-name=${UBER_JOB_ID}-spec --output="${log_dir}/%x.%j.out.txt" --cpus-per-task=32 --time=00:10:00 submit_spectral_pipeline.sh "$2")
+spec_id=$(sbatch --export=ALL,UBER_JOB_ID --job-name=${UBER_JOB_ID}-spec --output="${log_dir}/%x.%j.out.txt" --cpus-per-task=32 --time=00:10:00 submit_spectral_pipeline.sh "$2")
 spec_id=$(get_slurm_id "${spec_id}")
 echo "Submitted ${UBER_JOB_ID}-spec job: ${spec_id}"
 
 # Queue registration job
-reg_id=$(sbatch --export=UBER_JOB_ID --job-name=${UBER_JOB_ID}-reg --output="${log_dir}/%x.%j.out.txt" --dependency=afterok:${pgs_id}:${spec_id} --cpus-per-task=32 --time=00:20:00 submit_registration_pipeline.sh)
+reg_id=$(sbatch --export=ALL,UBER_JOB_ID --job-name=${UBER_JOB_ID}-reg --output="${log_dir}/%x.%j.out.txt" --dependency=afterok:${pgs_id}:${spec_id} --cpus-per-task=32 --time=00:20:00 submit_registration_pipeline.sh)
 reg_id=$(get_slurm_id "${reg_id}")
 echo "Submitted ${UBER_JOB_ID}-reg job: ${reg_id}"
 
