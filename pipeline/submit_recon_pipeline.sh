@@ -101,30 +101,36 @@ time singularity run --overlay registration-toolkit.overlay "${registration_tool
 echo
 
 # Center mesh
-echo "Centering and scaling mesh"
+echo "Centering and scaling reordered mesh"
 time singularity run --overlay pgs-recon.overlay "${pgs_recon_container}" \
   pgs-center \
   -i "${processed_job_dir}/mvs/${job_name}_1_re.obj" \
   --use-marker-dirs \
+  --save-transform "${processed_job_dir}/mvs/${job_name}_center.tfm.npy" \
   -o "${processed_job_dir}/${job_name}_final.obj"
 echo
 
-# Copy out OpenMVS final output
-echo "Collecting results"
-cp "${processed_job_dir}/mvs/${job_name}.obj" \
-   "${processed_job_dir}/mvs/${job_name}.mtl" \
-   "${processed_job_dir}/mvs/${job_name}"_material_*.jpg \
-   "${processed_job_dir}/"
+# Apply centering to original mesh (sans ground plane)
+echo "Centering and scaling original mesh"
+time singularity run --overlay pgs-recon.overlay "${pgs_recon_container}" \
+  pgs-center \
+  -i "${processed_job_dir}/mvs/${job_name}_0_gp.obj" \
+  --load-transform "${processed_job_dir}/mvs/${job_name}_center.tfm.npy" \
+  -o "${processed_job_dir}/${job_name}.obj"
 echo
+
+# Pre-remove ply's that we don't need to backup
+time rm "${processed_job_dir}/"mvs/scene*.ply
 
 # Package the intermediate files (remove them as we go)
 time tar -cvzf \
   "${processed_job_dir}/intermediate.tar.gz" \
-  "${processed_job_dir}/jpg" \
-  "${processed_job_dir}/mvg" \
-  "${processed_job_dir}/mvs" \
-  "${processed_job_dir}/metadata.json" \
-  $processed_job_dir/*.txt \
+  -C "${processed_job_dir}" \
+  "jpg" \
+  "mvg" \
+  "mvs" \
+  "metadata.json" \
+  $(find "${processed_job_dir}" -maxdepth 1 -type f -name '*.txt' -printf "%f\n") \
   --remove-files
 echo
 
