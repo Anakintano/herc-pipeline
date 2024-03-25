@@ -134,7 +134,7 @@ mesh_img="${processed_job_dir}/${job_name}_PGS.tif"
 echo
 
 # Generate masks
-export REG_MASK_OPEN_ITERS=${REG_MASK_OPEN_ITERS:-2}
+export REG_MASK_OPEN_ITERS=${REG_MASK_OPEN_ITERS:-4}
 echo "Generating moving mask (o=${REG_MASK_OPEN_ITERS})"
 time singularity run --overlay pgs-recon.overlay "${pgs_recon_container}" \
   pgs-generate-mask \
