@@ -22,15 +22,15 @@ fi
 if [[ $# -lt 2 ]]; then
   if [[ ! -z "$UBER_JOB_ID" ]]; then
     uber_shared="${PSCRATCH}/seales_uksr/herculaneum-processing/shared/${UBER_JOB_ID}"
-    pgs_data="${SCRATCH}/herculaneum/Processed/PGS/"$(sed -n -E 's/PGS=(.*)/\1/p' "${uber_shared}")
-    spectral_data="${SCRATCH}/herculaneum/Processed/Spectral/"$(sed -n -E 's/SPEC=(.*)/\1/p' "${uber_shared}")
+    pgs_data="${PSCRATCH}/herculaneum/Processed/PGS/"$(sed -n -E 's/PGS=(.*)/\1/p' "${uber_shared}")
+    spectral_data="${PSCRATCH}/herculaneum/Processed/Spectral/"$(sed -n -E 's/SPEC=(.*)/\1/p' "${uber_shared}")
     job_name="$(sed -n -E 's/NAME=(.*)/\1/p' "${uber_shared}")"
   else
     echo "Usage: submit_registration_pipeline.sh <recon-dir> <spectral-dir>"
     echo "  Path should be a path accessible from dtn."
-    echo "  Example: submit_registration_pipeline.sh ${SCRATCH}/herculaneum/Processed/PGS/Foo/ ${SCRATCH}/herculaneum/Processed/Spectral/Foo/"
+    echo "  Example: submit_registration_pipeline.sh ${PSCRATCH}/herculaneum/Processed/PGS/Foo/ ${PSCRATCH}/herculaneum/Processed/Spectral/Foo/"
     echo "Usage example with sbatch:"
-    echo "  sbatch -p CAC48M192_L --cpus-per-task=32 submit_registration_pipeline.sh ${SCRATCH}/herculaneum/Processed/PGS/Foo/ ${SCRATCH}/herculaneum/Processed/Spectral/Foo/"
+    echo "  sbatch -p CAC48M192_L --cpus-per-task=32 submit_registration_pipeline.sh ${PSCRATCH}/herculaneum/Processed/PGS/Foo/ ${PSCRATCH}/herculaneum/Processed/Spectral/Foo/"
     exit 2
   fi
 else
@@ -65,7 +65,7 @@ containers_dir="${PROJECT}/seales_uksr/containers"
 pgs_recon_container="${containers_dir}/pgs-recon.sif"
 registration_toolkit_container="${containers_dir}/registration-toolkit.sif"
 root_processing_dir="${PSCRATCH}/seales_uksr/herculaneum-processing"
-processed_dir="${SCRATCH}/herculaneum/Processed/Registration/"
+processed_dir="${PSCRATCH}/herculaneum/Processed/Registration/"
 
 # Generate a good job name
 if [[ -z "${job_name}" ]]; then
