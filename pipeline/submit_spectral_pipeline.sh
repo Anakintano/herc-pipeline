@@ -22,7 +22,7 @@ fi
 containers_dir="${PROJECT}/seales_uksr/containers"
 spectral_container="${containers_dir}/spectral-analysis.sif"
 root_processing_dir="${PSCRATCH}/seales_uksr/herculaneum-processing"
-processed_dir="${PSCRATCH}/herculaneum/Processed/Spectral/"
+processed_dir="${PSCRATCH}/seales_uksr/herculaneum/Processed/Spectral/"
 
 container=${SPEC_AN_CONTAINER:-"${spectral_container}"}
 overlay=${SPEC_AN_OVERLAY:-"spectral-analysis.overlay"}

@@ -51,7 +51,7 @@ pgs_recon_container="${containers_dir}/pgs-recon.sif"
 registration_toolkit_container="${containers_dir}/registration-toolkit.sif"
 root_processing_dir="${PSCRATCH}/seales_uksr/herculaneum-processing"
 recon_config_file="${PGS_CONFIG:-"${PROJECT}/seales_uksr/mellon-configs/pgs-recon-import-global.txt"}"
-processed_dir="${PSCRATCH}/herculaneum/Processed/PGS/"
+processed_dir="${PSCRATCH}/seales_uksr/herculaneum/Processed/PGS/"
 
 # Generated options
 dataset_path="$1"
