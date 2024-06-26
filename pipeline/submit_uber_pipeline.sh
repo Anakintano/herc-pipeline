@@ -1,10 +1,8 @@
 #!/bin/bash
 
-# Usage: ./submit_uber_pipeline.sh PGS_SRC_DIR SPEC_SRC_DIR [JOB_NAME]
+set -e
 
-get_slurm_id() {
-  echo "$1" | sed 's/Submitted batch job //'
-}
+# Usage: ./submit_uber_pipeline.sh PGS_SRC_DIR SPEC_SRC_DIR [JOB_NAME]
 
 export SBATCH_PARTITION=${SBATCH_PARTITION:-"CAC48M192_L"}
 
@@ -40,11 +38,11 @@ pgs_id=$(sbatch --parsable --export=ALL,UBER_JOB_ID --job-name=${UBER_JOB_ID}-re
 echo "Submitted ${UBER_JOB_ID}-recon job: ${pgs_id}"
 
 # Queue spectral enhancement job
-spec_id=$(sbatch --parsable --export=ALL,UBER_JOB_ID --job-name=${UBER_JOB_ID}-spec --output="${log_dir}/%x.%j.out.txt" --cpus-per-task=32 --time=00:10:00 submit_spectral_pipeline.sh "$2")
+spec_id=$(sbatch --parsable --export=ALL,UBER_JOB_ID --job-name=${UBER_JOB_ID}-spec --output="${log_dir}/%x.%j.out.txt" --cpus-per-task=16 --time=00:10:00 submit_spectral_pipeline.sh "$2")
 echo "Submitted ${UBER_JOB_ID}-spec job: ${spec_id}"
 
 # Queue registration job
-reg_id=$(sbatch --parsable --export=ALL,UBER_JOB_ID --job-name=${UBER_JOB_ID}-reg --output="${log_dir}/%x.%j.out.txt" --dependency=afterok:${pgs_id}:${spec_id} --cpus-per-task=32 --time=00:20:00 submit_registration_pipeline.sh)
+reg_id=$(sbatch --parsable --export=ALL,UBER_JOB_ID --job-name=${UBER_JOB_ID}-reg --output="${log_dir}/%x.%j.out.txt" --dependency=afterok:${pgs_id}:${spec_id} --cpus-per-task=16 --time=00:20:00 submit_registration_pipeline.sh)
 echo "Submitted ${UBER_JOB_ID}-reg job: ${reg_id}"
 
 # TODO: Queue voyager prep job

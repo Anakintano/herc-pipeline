@@ -15,22 +15,15 @@ set -e
 # Set up log dir
 if [[ ! -z "${SBATCH_OUTPUT}" ]]; then
   log_dir=$(dirname "${SBATCH_OUTPUT}")
-  [[ "${dir_name}" != "." ]] && mkdir -p "${dir_name}"
+  [[ "${log_dir}" != "." ]] && mkdir -p "${log_dir}"
 fi
 
 if [[ $# -lt 1 ]]; then
     echo "Usage: submit_recon_pipeline.sh <dataset_path_to_input_folder> <pgs-recon args>"
-    echo "  Path should be a path accessible from dtn."
     echo "  Example: submit_recon_pipeline.sh /mnt/gemini1-4/seales_uksr/herculaneum/Dailies/Preinterval/20211207_103351_7Dec2021_PHercPHerc1186Cr01_90d8c473"
     echo "Usage example with sbatch:"
-    echo "  sbatch -p CAC48M192_L --cpus-per-task=32 submit_recon_pipeline.sh /mnt/gemini1-4/seales_uksr/herculaneum/Dailies/Preinterval/20211207_103351_7Dec2021_PHercPHerc1186Cr01_90d8c473"
+    echo "  sbatch -p CAC48M192_L --cpus-per-task=32 submit_recon_pipeline.sh /pscratch/seales_uksr/herculaneum/Dailies/Preinterval/20211207_103351_7Dec2021_PHercPHerc1186Cr01_90d8c473"
     exit 2
-fi
-
-# Check if "dtn" configured as ssh host
-if ! ssh dtn exit ; then
-  echo "ssh Host 'dtn' not found or connection unsuccessful. Please add Host 'dtn' to your ssh config"
-  exit 2
 fi
 
 # Make sure overlay files exist
@@ -70,7 +63,7 @@ time singularity run --overlay pgs-recon.overlay "${pgs_recon_container}" \
   pgs-convert -i "${dataset_path}" \
   --filter-cap 0 \
   -o "${processed_job_dir}/jpg" \
-  -- -gamma=0.4545 -stretch=0.25,0.75 -shadows=60 -brightness-contrast=0.1,0.35 -sharpen
+  -- -gamma=0.4545 -brightness-contrast=-.1,.35 -shadows-highlights=.5,0 -brightness-contrast=.05
 echo
 
 # Run reconstruction
@@ -119,9 +112,6 @@ time singularity run --overlay pgs-recon.overlay "${pgs_recon_container}" \
   -o "${processed_job_dir}/${job_name}.obj"
 echo
 
-# Pre-remove ply's that we don't need to backup
-time rm "${processed_job_dir}/"mvs/scene*.ply
-
 # Package the intermediate files (remove them as we go)
 time tar -cvzf \
   "${processed_job_dir}/intermediate.tar.gz" \
@@ -134,8 +124,8 @@ time tar -cvzf \
   --remove-files
 echo
 
-# Copy back to Gemini in Processed/ folder
-echo "Copying results to gemini"
+# Copy back to Processed/PGS folder
+echo "Copying results to processed directory"
 time rsync -a --remove-source-files "${processed_job_dir}" "${processed_dir}/"
 echo
 
