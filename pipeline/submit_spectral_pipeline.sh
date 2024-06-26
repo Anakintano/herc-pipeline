@@ -15,7 +15,7 @@ set -e
 # Set up log dir
 if [[ ! -z "${SBATCH_OUTPUT}" ]]; then
   log_dir=$(dirname "${SBATCH_OUTPUT}")
-  [[ "${dir_name}" != "." ]] && mkdir -p "${dir_name}"
+  [[ "${log_dir}" != "." ]] && mkdir -p "${log_dir}"
 fi
 
 # Important paths
@@ -36,14 +36,14 @@ fi
 module load ccs/singularity
 
 # Generated options
-dtn_path="$1"
-daily_prefix=$(basename $(dirname "${dtn_path}") | sed 's/MVDaily_//')
+in_path="$1"
+daily_prefix=$(basename $(dirname "${in_path}") | sed 's/MVDaily_//')
 
 if [[ ! -z "$UBER_JOB_ID" ]]; then
   uber_shared="${PSCRATCH}/seales_uksr/herculaneum-processing/shared/${UBER_JOB_ID}"
   job_name="${daily_prefix}_$(sed -n -E 's/NAME=(.*)/\1/p' "${uber_shared}")"
 else
-  job_name="${daily_prefix}_$(basename "${dtn_path}")"
+  job_name="${daily_prefix}_$(basename "${in_path}")"
 fi
 
 processed_job_name="${job_name}_spectral_$(date +'%Y%m%d_%H%M%S')"
@@ -51,7 +51,7 @@ processed_job_dir="${root_processing_dir}/${processed_job_name}"
 
 # Copy data to LCC
 echo "Copying dataset to lcc"
-time rsync -a "${dtn_path%/}/" "${root_processing_dir}/${job_name}/"
+time rsync -a "${in_path%/}/" "${root_processing_dir}/${job_name}/"
 echo
 
 # Normalization
@@ -111,8 +111,8 @@ time cp "${root_processing_dir}/${job_name}/Processed/"*_PSC.tif \
         "${processed_job_dir}/Processed/"
 echo
 
-# Copy back to Gemini in Processed/ folder
-echo "Copying results to gemini"
+# Copy back to Processed/Spectral folder
+echo "Copying results to processed directory"
 time rsync -a --remove-source-files "${processed_job_dir%/}" "${processed_dir}/"
 echo
 
