@@ -1,18 +1,20 @@
 import argparse
-import os
 import sys
 from copy import deepcopy
 
 from prompt_toolkit import prompt
 from prompt_toolkit.validation import Validator
 
-# Need to add PWD to PATH for slurm: https://stackoverflow.com/a/39574373
-sys.path.append(os.getcwd())
+from educelab.hpc.slurm import add_cwd_to_path
+
+# add cwd to path so the local cluster/common modules import under slurm
+add_cwd_to_path()
+import cluster
 from common import (setup_logging, load_config_file, save_config_file,
-                    CPU_PARTITION, GPU_PARTITION, LOG_DIR, SHARED_DIR)
+                    LOG_DIR, SHARED_DIR)
 from submit_uber_pipeline import (checkboxlist_prompt, in_range, queue_pipeline,
                                   prompt_save_configs)
-import globus_login as tx
+from educelab.globus import config as globus_config, login as globus_login
 from time import sleep
 
 
@@ -219,6 +221,10 @@ def edit_cfg(cfg):
 
 
 def main():
+    # See submit_uber_pipeline.main(): keeps plain print() output in order with
+    # the print_fmt() warnings when stdout is piped or redirected.
+    sys.stdout.reconfigure(line_buffering=True)
+
     parser = argparse.ArgumentParser()
     parser.add_argument('--list-pipeline-ids',
                         action=argparse.BooleanOptionalAction, default=True)
@@ -227,10 +233,15 @@ def main():
                         default=True, help='Enable GPU reconstruction.')
     parser.add_argument('--dry-run', '-n', action='store_true',
                         help='Report job information but don\'t queue jobs.')
-    parser.add_argument('--cpu-partition', default=CPU_PARTITION,
-                        help='Queue jobs on provided partition')
-    parser.add_argument('--gpu-partition', default=GPU_PARTITION,
-                        help='Queue GPU jobs on provided partition')
+    parser.add_argument('--cluster', default=None,
+                        help='Cluster profile to submit against (overrides '
+                             '$EL_CLUSTER and the config\'s active key).')
+    parser.add_argument('--cpu-partition', default=None,
+                        help='Queue jobs on provided partition '
+                             '(default: active cluster\'s CPU partition)')
+    parser.add_argument('--gpu-partition', default=None,
+                        help='Queue GPU jobs on provided partition '
+                             '(default: active cluster\'s GPU partition)')
     parser.add_argument('--log-level',
                         choices=['DEBUG', 'INFO', 'WARNING', 'ERROR',
                                  'CRITICAL'], type=str.upper, default='INFO')
@@ -240,6 +251,11 @@ def main():
     parser.add_argument('-o', '--offline', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     setup_logging(args.log_level, exclude=['neo4j', 'asyncio', 'globus_sdk'])
+
+    # Honor --cluster (falls back to $EL_CLUSTER / active key) and pin it so the
+    # queued worker jobs inherit the same cluster via --export=ALL.
+    cluster.set_active(args.cluster)
+    print(f'Cluster: {cluster.CLUSTER}')
 
     # admin mode:
     #  - disable required stages
@@ -318,7 +334,7 @@ def main():
 
     # make sure globus has a token
     if not args.dry_run and not args.offline:
-        tx.login([v['uuid'] for v in tx.ENDPOINTS.values()])
+        globus_login(globus_config.endpoint_uuids())
 
     # set up common dirs
     if not args.dry_run:

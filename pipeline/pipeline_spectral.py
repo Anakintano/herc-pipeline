@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-#SBATCH -A col_seales_uksr
 #SBATCH --mail-type=END
 #SBATCH --job-name=pipeline-spectral
 #SBATCH --output=logs/pipeline-spectral_%A_out.txt
@@ -9,17 +8,23 @@ from __future__ import print_function
 
 import argparse
 import logging
-import os
 import shutil
 import sys
 from datetime import datetime as dt, timezone as tz
 from pathlib import Path
 
-# Need to add PWD to PATH for slurm: https://stackoverflow.com/a/39574373
-sys.path.append(os.getcwd())
+from educelab.hpc.apptainer import run as singularity_run
+from educelab.hpc.lmod import module
+from educelab.hpc.local import run
+from educelab.hpc.perf import timedelta_str
+from educelab.hpc.slurm import add_cwd_to_path
+
+# add cwd to path so the local cluster/common modules import under slurm
+add_cwd_to_path()
+from cluster import APPTAINER_MODULES
 from common import (WORKING_DIR, PROCESSED_DIR_SPEC, CONTAINERS_DIR,
                     OVERLAY_DIR, SLURM_JOB_ID, SLURM_NODE_NAME, UBER_JOB_ID,
-                    setup_logging, module, timedelta_str, run, singularity_run)
+                    setup_logging, resolve_container)
 import metadata as pipeline_meta
 
 NORMALIZE_ARGS = ['-normalize']
@@ -73,8 +78,9 @@ def main():
     env_args.add_argument('--backend', default='singularity', choices=['local', 'singularity'])
 
     cnt_args = parser.add_argument_group('containers')
-    cnt_args.add_argument('--spec-an-container', type=Path,
-                          default=CONTAINERS_DIR / 'spectral-analysis.sif')
+    cnt_args.add_argument('--spec-an-container', type=Path, default=None,
+                          help='spectral-analysis container (default: newest '
+                               'spectral-analysis*.sif in the containers dir)')
     cnt_args.add_argument('--overlay-root', type=Path, default=OVERLAY_DIR)
     args = parser.parse_args()
 
@@ -95,16 +101,19 @@ def main():
 
     # containers and overlays
     spec_container = args.spec_an_container
-
-    spec_overlay = args.overlay_root / Path(spec_container).with_suffix(
-        '.overlay').name
-    if not spec_overlay.exists():
-        spec_overlay = None
+    spec_overlay = None
 
     # Set up local running
     use_singularity = args.backend == 'singularity'
     if args.backend == 'singularity':
         run_cmd = singularity_run
+        if spec_container is None:
+            spec_container = resolve_container('spectral-analysis',
+                                               CONTAINERS_DIR)
+        spec_overlay = args.overlay_root / Path(spec_container).with_suffix(
+            '.overlay').name
+        if not spec_overlay.exists():
+            spec_overlay = None
     elif args.backend == 'local':
         run_cmd = run
         spec_container = 'local'
@@ -164,10 +173,10 @@ def main():
     )
     pipeline_meta.write_intermediate(working_dir, job_metadata)
 
-    # load singularity
+    # load apptainer
     if use_singularity:
-        logger.info('loading singularity')
-        module('load', 'ccs/singularity')
+        logger.info('loading apptainer')
+        module('load', *APPTAINER_MODULES)
 
     # generate normalized images (N)
     logger.info('generating normalized images (N)')
@@ -262,4 +271,6 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    from hercdb_status import report_stage
+    with report_stage('SPEC'):
+        main()

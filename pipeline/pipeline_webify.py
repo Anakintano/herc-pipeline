@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-#SBATCH -A col_seales_uksr
 #SBATCH --mail-type=END
 #SBATCH --job-name=pipeline-webify
 #SBATCH --output=logs/pipeline-webify_%A_out.txt
@@ -9,30 +8,62 @@ from __future__ import print_function
 
 import argparse
 import logging
-import os
+import re
 import shutil
 import sys
 from datetime import datetime as dt, timezone as tz
 from pathlib import Path
 import json
 
-# Need to add PWD to PATH for slurm: https://stackoverflow.com/a/39574373
-sys.path.append(os.getcwd())
+from educelab.hpc.apptainer import run as singularity_run
+from educelab.hpc.lmod import module
+from educelab.hpc.local import run
+from educelab.hpc.perf import timedelta_str
+from educelab.hpc.slurm import add_cwd_to_path
+
+# add cwd to path so the local cluster/common modules import under slurm
+add_cwd_to_path()
+from cluster import APPTAINER_MODULES
 from common import (WORKING_DIR, PROCESSED_DIR_WEB, CONTAINERS_DIR, OVERLAY_DIR,
                     SLURM_JOB_ID, SLURM_NODE_NAME, UBER_JOB_ID, setup_logging,
-                    module, timedelta_str, run, singularity_run, find_n)
+                    find_n, resolve_container)
+from pipeline_spectral import ENHANCEMENT_PASSES
 import metadata as pipeline_meta
 
 # Hardcoded image-derivative parameters. Recorded in the dataset metadata as
 # part of parameters.processing for forensic transparency.
-IMAGE_RESOLUTIONS = ['full', 4092, 2048, 1024, 800, 640]
+#
+# These are web/preview derivatives only; full-resolution, full-bit-depth
+# masters live in the upstream spectral dataset and are distributed separately.
+# 'full' is retained at web quality so the group can share a full-size JPEG with
+# media without pulling the TIFF master. The rest form a small preview ladder:
+# 2048 (lightbox), 1024 (inline embed), 640 (thumbnail).
+IMAGE_RESOLUTIONS = ['full', 2048, 1024, 640]
 IMAGE_QUALITY = 95
-VOYAGER_PREPPY_ARGS = ['--keep-tmp']
+PREPPY_ARGS = ['--keep-tmp']
+
+# Scene units for the object manifest. Recon autoscales the reconstruction to
+# real-world centimeters via the MVG sample-square (pgs-recon --mvg-autoscale),
+# so the delivered geometry is in cm — matching preppy's default scene unit.
+MESH_UNITS = 'cm'
+
+# Credit / copyright line stamped into every object manifest.
+CREDIT = '(c) University of Kentucky. All rights reserved.'
+
+# No-data back-fill color, applied to the default (RGB) variant only. The
+# spectral and PGS retextures fill unprojected texels with pure black
+# (pgs-retexture --empty-color 0); declaring that as the no-data color makes
+# preppy dilate the nearest chart pixels over those black edges before KTX2
+# encoding, so mipmaps don't bleed black into the atlas. Applied to RGB alone:
+# on the analytical IR passes (IR1050 FE*, PGS IR940) a legitimately-black texel
+# carries carbon/ink signal that must not be dilated over, so those variants
+# keep their raw atlas.
+RGB_NODATA_FILL = '#000000'
 
 
-def _build_format_args(jpg_dir: Path, webp_dir: Path):
+def _build_format_args(jpg_dir: Path):
     """Build the ImageMagick `convert` operator list for the multi-resolution
-    derivative pyramid. Driven by IMAGE_RESOLUTIONS / IMAGE_QUALITY so the
+    derivative ladder. Driven by IMAGE_RESOLUTIONS / IMAGE_QUALITY so the
     metadata constants are the single source of truth."""
     parts = []
     for res in IMAGE_RESOLUTIONS:
@@ -48,7 +79,6 @@ def _build_format_args(jpg_dir: Path, webp_dir: Path):
             '-quality', str(IMAGE_QUALITY),
             '-set', 'filename:f', '%t_%wx%h',
             '-write', f'{str(jpg_dir)}/%[filename:f].jpg',
-            '-write', f'{str(webp_dir)}/%[filename:f].webp',
         ])
         parts.append(')')
     parts.append('null:')
@@ -62,6 +92,9 @@ def main():
                         help='Path to processed spectral dataset')
     parser.add_argument('--reg-dir', '-i', required=True, type=str,
                         help='Path to registration result dataset')
+    parser.add_argument('--pgs-dir', required=True, type=str,
+                        help='Path to processed PGS dataset (source of the '
+                             'PGS IR940 mesh variant)')
     parser.add_argument('--name', '-n', type=str, help='Job name')
     parser.add_argument('--group-title', type=str, required=True,
                         help='Group title, e.g. "P.Herc. 1044"')
@@ -81,8 +114,9 @@ def main():
                           default=PROCESSED_DIR_WEB)
 
     cnt_args = parser.add_argument_group('containers')
-    cnt_args.add_argument('--prep-container', type=Path,
-                          default=CONTAINERS_DIR / 'dri-voyager-preppy.sif')
+    cnt_args.add_argument('--prep-container', type=Path, default=None,
+                          help='preppy container (default: newest preppy*.sif '
+                               'in the containers dir)')
     cnt_args.add_argument('--overlay-root', type=Path, default=OVERLAY_DIR)
     args = parser.parse_args()
 
@@ -93,6 +127,7 @@ def main():
     # setup job
     spec_dir = Path(args.spec_dir) / 'Processed'
     reg_dir = Path(args.reg_dir)
+    pgs_dir = Path(args.pgs_dir)
     job_start = dt.now(tz.utc)
     if args.name is not None:
         job_name = args.name
@@ -103,10 +138,10 @@ def main():
     processed_dir = args.processed_root / job_name
     voyager_dir = working_dir / 'voyager'
     jpg_dir = working_dir / 'jpg'
-    webp_dir = working_dir / 'webp'
 
     # containers and overlays
-    prep_container = args.prep_container
+    prep_container = args.prep_container or resolve_container(
+        'preppy', CONTAINERS_DIR)
 
     prep_overlay = args.overlay_root / Path(prep_container).with_suffix(
         '.overlay').name
@@ -118,19 +153,20 @@ def main():
                 f'{f" ({UBER_JOB_ID})" if UBER_JOB_ID is not None else ""}')
     logger.info(f'spectral dataset directory: {str(spec_dir)}')
     logger.info(f'registration dataset directory: {str(reg_dir)}')
+    logger.info(f'pgs dataset directory: {str(pgs_dir)}')
     logger.info(f'working directory: {str(working_dir)}')
     logger.info(f'processed directory: {str(processed_dir)}')
     logger.info(f'node: {SLURM_NODE_NAME}, slurm job id: {SLURM_JOB_ID}')
     logger.debug(
-        f'dri-voyager-preppy: {str(prep_container)}'
+        f'preppy: {str(prep_container)}'
         f'{f" ({str(prep_overlay)})" if prep_overlay is not None else ""}')
 
-    # load singularity
-    logger.info('loading singularity')
-    module('load', 'ccs/singularity')
+    # load apptainer
+    logger.info('loading apptainer')
+    module('load', *APPTAINER_MODULES)
 
     # set up working directories
-    for d in working_dir, voyager_dir, jpg_dir, webp_dir:
+    for d in working_dir, voyager_dir, jpg_dir:
         d.mkdir(exist_ok=True, parents=True)
 
     # Initialize dataset metadata: read both parents, verify sample
@@ -142,16 +178,19 @@ def main():
         pipeline_meta.DATASET_TYPE_SPECTRAL_PROCESSED)
     reg_parent = pipeline_meta.build_parent_entry(
         'registration', reg_dir, pipeline_meta.DATASET_TYPE_REGISTRATION)
+    pgs_parent = pipeline_meta.build_parent_entry(
+        'pgs', pgs_dir, pipeline_meta.DATASET_TYPE_PGS_PROCESSED)
     parent_samples = {
         'registration': pipeline_meta.get_parent_sample(reg_dir),
         'spectral': pipeline_meta.get_parent_sample(spec_parent_dir),
+        'pgs': pipeline_meta.get_parent_sample(pgs_dir),
     }
     canonical_sample = pipeline_meta.verify_sample_consistency(
         parent_samples, override=args.skip_uuid_mismatch)
     overrides = ['skip_uuid_mismatch'] if args.skip_uuid_mismatch else []
     containers_meta = [
         pipeline_meta.container_entry(
-            'dri-voyager-preppy', prep_container, prep_overlay),
+            'preppy', prep_container, prep_overlay),
     ]
     processing_params = {
         'group_title': args.group_title,
@@ -159,12 +198,14 @@ def main():
         'skip_uuid_mismatch': args.skip_uuid_mismatch,
         'image_resolutions': list(IMAGE_RESOLUTIONS),
         'image_quality': IMAGE_QUALITY,
-        'voyager_preppy_args': list(VOYAGER_PREPPY_ARGS),
+        'preppy_args': list(PREPPY_ARGS),
+        'mesh_units': MESH_UNITS,
+        'rgb_nodata_fill': RGB_NODATA_FILL,
     }
     job_metadata = pipeline_meta.initial_metadata(
         dataset_type=pipeline_meta.DATASET_TYPE_WEB,
         pipeline_name='pipeline_webify',
-        parents=[spec_parent, reg_parent],
+        parents=[spec_parent, reg_parent, pgs_parent],
         sample=canonical_sample,
         containers=containers_meta,
         processing_params=processing_params,
@@ -183,15 +224,29 @@ def main():
     if rgb_mesh is None:
         logger.error(msg)
         sys.exit(1)
-    ir_mesh, msg = find_n(reg_dir, '*IR1050_FE2.obj')
-    if ir_mesh is None:
+    # Every IR1050 enhancement-pass mesh (FE1..FEn, one per
+    # pipeline_spectral.ENHANCEMENT_PASSES entry); each becomes its own variant.
+    ir_meshes, msg = find_n(reg_dir, '*IR1050_FE*.obj',
+                            cnt=len(ENHANCEMENT_PASSES))
+    if ir_meshes is None:
+        logger.error(msg)
+        sys.exit(1)
+    ir_meshes = sorted(ir_meshes)
+    # The PGS-native 940 nm mesh (photometric-stereo geometry retextured from the
+    # 940 nm band by the recon/PGS stage) — surfaced as its own variant.
+    ir940_mesh, msg = find_n(pgs_dir, '*_IR940.obj')
+    if ir940_mesh is None:
         logger.error(msg)
         sys.exit(1)
     rgb_img, msg = find_n(spec_dir, '*_PSC.tif')
     if rgb_img is None:
         logger.error(msg)
         sys.exit(1)
-    ir_imgs, msg = find_n(spec_dir, '*_FE*.tif', cnt=8)
+    # 2D image ladder: only the 1050 nm IR band (the meshed wavelength) across
+    # its enhancement passes (FE1..FEn). The 940 nm band is surfaced on the web
+    # as a 3D mesh variant (above) but is not given a flat-image ladder here.
+    ir_imgs, msg = find_n(spec_dir, '*M1050IR*_FE*.tif',
+                          cnt=len(ENHANCEMENT_PASSES))
     if ir_imgs is None:
         logger.error(msg)
         sys.exit(1)
@@ -199,7 +254,7 @@ def main():
     # generate multiscale images
     logger.info(f'generating web versions of image files')
     step_start = dt.now(tz.utc)
-    formats = _build_format_args(jpg_dir, webp_dir)
+    formats = _build_format_args(jpg_dir)
     logger.info(f' - {rgb_img.name}')
     singularity_run([
         'convert', str(rgb_img), '-quiet', '-colorspace', 'sRGB', *formats
@@ -215,23 +270,43 @@ def main():
     # write preppy batch file
     logger.info('writing prep batch file')
     step_start = dt.now(tz.utc)
+    # preppy consumes a flat array of objects, each with a flat variants[] (one
+    # self-contained glb per variant, one manifest per object). RGB and the IR
+    # meshes are variants of a single object so the viewer toggles between them
+    # with the camera fixed. RGB is the default variant.
+    object_id = re.sub(r'[^A-Za-z0-9]', '',
+                       f'{args.group_title}{args.item_title}')
+    variants = [
+        {
+            'suffix': 'rgb',
+            'label': 'Spectral RGB',
+            'obj': str(rgb_mesh),
+            'default': True,
+            'nodataFill': RGB_NODATA_FILL,
+        },
+    ]
+    for mesh in ir_meshes:
+        match = re.search(r'FE\d+', mesh.stem)
+        fe = match.group(0) if match else mesh.stem
+        variants.append({
+            'suffix': f'ir1050_{fe.lower()}',
+            'label': f'IR 1050 ({fe})',
+            'obj': str(mesh),
+        })
+    variants.append({
+        'suffix': 'pgs_ir940',
+        'label': 'PGS IR 940',
+        'obj': str(ir940_mesh),
+    })
     prep_meta = [
         {
-            'title': args.group_title,
-            'documents': [
-                {
-                    'obj': str(rgb_mesh),
-                    'stem': rgb_mesh.stem,
-                    'title': f'{args.group_title}, {args.item_title}',
-                    'navTitle': args.item_title
-                },
-                {
-                    'obj': str(ir_mesh),
-                    'stem': ir_mesh.stem,
-                    'title': f'{args.group_title}, {args.item_title} (IR1050)',
-                    'navTitle': f'{args.item_title} (IR)'
-                }
-            ]
+            'id': object_id,
+            'prefix': object_id,
+            'title': f'{args.group_title}, {args.item_title}',
+            'inventory': args.group_title,
+            'credit': CREDIT,
+            'units': MESH_UNITS,
+            'variants': variants,
         }
     ]
     prep_meta_file = voyager_dir / 'preppy.json'
@@ -244,10 +319,10 @@ def main():
     logger.info(f'generating web versions of mesh files')
     step_start = dt.now(tz.utc)
     singularity_run([
-        'voyager-preppy',
+        'preppy',
         '-i', str(prep_meta_file),
         '-o', str(voyager_dir),
-        *VOYAGER_PREPPY_ARGS,
+        *PREPPY_ARGS,
     ], container=prep_container, overlay=prep_overlay)
     step_duration = timedelta_str(dt.now(tz.utc) - step_start)
     logger.info(f'complete ({step_duration})')
@@ -269,12 +344,10 @@ def main():
     # metadata.json.tmp with metadata.json.
     logger.info('finalizing dataset metadata')
     jpg_files = sorted(jpg_dir.glob('*.jpg'))
-    webp_files = sorted(webp_dir.glob('*.webp'))
     outputs = {
         'voyager_package': pipeline_meta.directory_entries(
             voyager_dir, working_dir),
         'web_jpgs': pipeline_meta.file_entries(jpg_files, working_dir),
-        'web_webps': pipeline_meta.file_entries(webp_files, working_dir),
         'intermediate_archive': pipeline_meta.file_entry(
             working_dir / 'intermediate.tar.gz', working_dir),
     }
@@ -304,4 +377,6 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    from hercdb_status import report_stage
+    with report_stage('WEB'):
+        main()

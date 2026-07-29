@@ -16,7 +16,7 @@ from datetime import datetime as dt, timezone as tz
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-SCHEMA_VERSION = '1.0'
+SCHEMA_VERSION = '2.0'
 
 DATASET_TYPE_PGS_RAW = 'pgs_raw'
 DATASET_TYPE_SPECTRAL_RAW = 'spectral_raw'
@@ -119,6 +119,44 @@ def explicit_arg_dests(parser, argv: Sequence[str]) -> List[str]:
         elif name in short_to_dest:
             seen.add(short_to_dest[name])
     return sorted(seen)
+
+
+def recon_sfm_scene(recon_root: Path) -> Optional[Path]:
+    """Locate the structured SfM scene the reconstructed mesh lives in.
+
+    `recon_root` is a directory holding a pgs-recon `metadata.json` and its
+    `mvg/` tree (either a live recon working dir, or a registration working dir
+    with the recon archive extracted into it). pgs-recon records its solved
+    scenes in `paths`, keyed `sfm_recon_structured` (preferred — carries
+    structure) and `sfm_recon`. Those values are absolute paths from the
+    original run, so they are re-rooted under `recon_root`. Returns None if no
+    scene can be found.
+    """
+    recon_root = Path(recon_root)
+    meta_path = recon_root / METADATA_FILENAME
+    if not meta_path.exists():
+        return None
+    with open(meta_path) as f:
+        meta = json.load(f)
+    paths = meta.get('paths', {})
+    base = paths.get('output')
+    for key in ('sfm_recon_structured', 'sfm_recon'):
+        raw = paths.get(key)
+        if not raw:
+            continue
+        p = Path(raw)
+        candidates: List[Path] = []
+        if base:
+            try:
+                candidates.append(recon_root / p.relative_to(base))
+            except ValueError:
+                pass
+        # Fall back to matching the scene file by name under mvg/.
+        candidates.extend(sorted(recon_root.glob(f'mvg/**/{p.name}')))
+        for cand in candidates:
+            if cand.exists():
+                return cand
+    return None
 
 
 def read_parent_metadata(parent_dir: Path) -> Dict[str, Any]:

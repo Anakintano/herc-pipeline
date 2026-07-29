@@ -1,0 +1,44 @@
+# Cluster profiles for the Herculaneum processing pipeline.
+#
+# This file ships with the repo and provides the built-in defaults. To add a
+# cluster or override any value, create a user config at
+#   ~/.config/educelab-hpc/clusters.toml
+# (or $XDG_CONFIG_HOME/educelab-hpc/clusters.toml). The user file is merged on
+# top of this one, per cluster, so you only need to specify the keys you change.
+#
+# Select the active cluster with the EL_CLUSTER environment variable, e.g.
+#   export EL_CLUSTER=ecc
+# If EL_CLUSTER is unset, the `active` key below is used.
+#
+# Paths: `scratch_dir` and `project_dir` are the two per-cluster roots and may
+# use environment variables ($PROJECT, $PSCRATCH, ...). The pipeline derives:
+#   <scratch_dir>/herculaneum             -> data
+#   <scratch_dir>/herculaneum-processing  -> working / logs / shared
+#   <project_dir>/containers              -> apptainer .sif images
+#   <project_dir>/herc-configs            -> pipeline config files
+# The last two can be relocated independently with the optional `containers_dir`
+# and `configs_dir` keys (absolute, or env-var-expanded).
+
+active = "lcc"
+
+# University of Kentucky LCC (OpenHPC / Lmod under /opt/ohpc).
+[clusters.lcc]
+scratch_dir       = "$PSCRATCH/seales_uksr"
+project_dir       = "$PROJECT/seales_uksr"
+cpu_account       = "col_seales_uksr"
+gpu_account       = "gol_seales_uksr"
+cpu_partition     = "CAL48M192_L"
+gpu_partition     = "V4V32_SKY32M192_L"
+gpu_gres          = "gpu:1"
+apptainer_modules = ["ccs/singularity"]
+
+# University of Kentucky ECC (Spack-provided apptainer)
+[clusters.ecc]
+scratch_dir       = "$PSCRATCH/cpa232_pherc"
+project_dir       = "$PROJECT/director_educelabstaff"
+cpu_account       = "goe_cpa232_pherc"
+gpu_account       = "goe_cpa232_pherc"
+cpu_partition     = "H4V80_ICE64M512_L"
+gpu_partition     = "H4V80_ICE64M512_L"
+gpu_gres          = "h100:1"
+apptainer_modules = ["ecc/spack/0.23.1", "apptainer/1.3.6-m6hnups"]

@@ -3,16 +3,39 @@ from __future__ import print_function
 import json
 import logging
 import os
-import subprocess as sp
-import sys
 import time
-from datetime import timedelta as td
 from pathlib import Path
 from typing import List, Tuple, Union, Optional
 
-PROJECT = Path(os.environ.get('PROJECT', '')) / 'seales_uksr'
-PSCRATCH = Path(os.environ.get('PSCRATCH', '')) / 'seales_uksr'
-SCRATCH = Path(os.environ.get('SCRATCH', ''))
+from educelab.hpc.apptainer import find_container
+
+# The two per-cluster roots come from the active cluster profile. The educelab-
+# hpc helpers (module, run, sbatch, etc.) and the other cluster values
+# (accounts/partitions/gres/modules) are imported directly from `educelab.hpc`
+# and `cluster` by the scripts that use them. Select the active cluster with
+# EL_CLUSTER or --cluster; see cluster.py.
+from cluster import (SCRATCH_DIR as _SCRATCH_DIR, PROJECT_DIR as _PROJECT_DIR,
+                     CONTAINERS_DIR as _CONTAINERS_DIR_OVERRIDE,
+                     CONFIGS_DIR as _CONFIGS_DIR_OVERRIDE)
+
+
+def _expand(path_str):
+    """Expand ~ and environment variables (e.g. $PROJECT) in a config path."""
+    return Path(os.path.expanduser(os.path.expandvars(path_str)))
+
+
+def _project_subdir(override, default_name):
+    """Resolve a directory that defaults to <project_dir>/<default_name> but can
+    be relocated anywhere by a cluster profile override (which may use env vars
+    such as $PROJECT)."""
+    if override:
+        return _expand(override)
+    return PROJECT_DIR / default_name
+
+
+# Per-cluster roots, fully determined by the active profile.
+SCRATCH_DIR = _expand(_SCRATCH_DIR)
+PROJECT_DIR = _expand(_PROJECT_DIR)
 SLURM_JOB_ID = os.environ.get('SLURM_JOB_ID', 'n/a')
 SLURM_NODE_NAME = os.environ.get('SLURMD_NODENAME', 'n/a')
 UBER_JOB_ID = os.environ.get('UBER_JOB_ID', None)
@@ -23,8 +46,8 @@ REL_PROCESSED_DIR_SPEC = REL_PROCESSED_DIR / 'Spectral'
 REL_PROCESSED_DIR_REG = REL_PROCESSED_DIR / 'Registration'
 REL_PROCESSED_DIR_WEB = REL_PROCESSED_DIR / 'Web'
 
-DATA_DIR = PSCRATCH / 'herculaneum'
-WORKING_DIR = PSCRATCH / 'herculaneum-processing'
+DATA_DIR = SCRATCH_DIR / 'herculaneum'
+WORKING_DIR = SCRATCH_DIR / 'herculaneum-processing'
 LOG_DIR = WORKING_DIR / 'logs'
 SHARED_DIR = WORKING_DIR / 'shared'
 PROCESSED_DIR = DATA_DIR / REL_PROCESSED_DIR
@@ -32,14 +55,25 @@ PROCESSED_DIR_PGS = DATA_DIR / REL_PROCESSED_DIR_PGS
 PROCESSED_DIR_SPEC = DATA_DIR / REL_PROCESSED_DIR_SPEC
 PROCESSED_DIR_REG = DATA_DIR / REL_PROCESSED_DIR_REG
 PROCESSED_DIR_WEB = DATA_DIR / REL_PROCESSED_DIR_WEB
-CONTAINERS_DIR = PROJECT / 'containers'
+
+CONTAINERS_DIR = _project_subdir(_CONTAINERS_DIR_OVERRIDE, 'containers')
+CONFIGS_DIR = _project_subdir(_CONFIGS_DIR_OVERRIDE, 'herc-configs')
 OVERLAY_DIR = Path()
 
-CPU_ACCOUNT = 'col_seales_uksr'
-GPU_ACCOUNT = 'gol_seales_uksr'
 
-CPU_PARTITION = 'CAL48M192_L'
-GPU_PARTITION = 'V4V32_SKY32M192_L'
+def resolve_container(name: str, containers_dir: Path = CONTAINERS_DIR) -> Path:
+    """Return the newest matching `<name>*.sif` in `containers_dir`.
+
+    Wraps educelab-hpc `find_container` (which version-sorts matches) and takes
+    the highest version. Exits with a clear message if nothing matches, so a
+    missing or misnamed container fails loudly at the point of use — up front in
+    the submit script, or at stage startup for a standalone run."""
+    matches = find_container(containers_dir, name)
+    if not matches:
+        raise SystemExit(
+            f"ERROR: no '{name}' container (matching '{name}*.sif') found in "
+            f"{containers_dir}")
+    return matches[-1]
 
 
 def exclusion_filter(exclude_list):
@@ -63,85 +97,6 @@ def setup_logging(level=logging.INFO, exclude=None):
 
     if exclude is not None:
         logging.getLogger().handlers[0].addFilter(exclusion_filter(exclude))
-
-
-def module(command, *arguments):
-    """For loading lmod modules, e.g. 'module load ccs/singularity'"""
-    proc = sp.Popen(
-        ['/opt/ohpc/admin/lmod/lmod/libexec/lmod', 'python', command] + list(
-            arguments), stdout=sp.PIPE, stderr=sp.PIPE)
-    stdout, stderr = proc.communicate()
-    err_out = sys.stderr
-    if os.environ.get('LMOD_REDIRECT', 'yes') != 'no':
-        err_out = sys.stdout
-
-    print(stderr.decode(), file=err_out)
-    exec(stdout.decode())
-
-
-def timedelta_str(delta: td):
-    days = delta.days
-    hours, rem = divmod(delta.seconds, 3600)
-    mins, secs = divmod(rem, 60)
-    has_days = days > 0
-    has_hours = has_days or hours > 0
-    has_mins = has_hours or mins > 0
-
-    dur_str = f'{secs}s'
-    dur_str = f'{mins}m{dur_str}' if has_mins else dur_str
-    dur_str = f'{hours}h{dur_str}' if has_hours else dur_str
-    dur_str = f'{days}d{dur_str}' if has_days else dur_str
-    return dur_str
-
-
-def run(cmd: List[str], *a, **k):
-    logger = logging.getLogger('pipeline-common')
-    logger.debug(f'running command: \'{" ".join(cmd)}\'')
-    try:
-        return sp.run(cmd, check=True)
-    except sp.SubprocessError as e:
-        logger.exception('run failed', exc_info=e)
-        sys.exit(f'{e.args}')
-
-
-def sbatch(args: List[str], parsable=True):
-    logger = logging.getLogger('pipeline-common')
-    cmd = ['sbatch']
-    if parsable:
-        cmd.append('--parsable')
-    cmd.extend(args)
-    logger.debug(f'running command: \'{" ".join(cmd)}\'')
-    try:
-        res = sp.run(cmd, check=True, capture_output=True)
-    except sp.CalledProcessError as e:
-        logger.debug('stdout:\n%s', e.stdout.decode())
-        logger.debug('stderr:\n%s', e.stderr.decode())
-        logger.exception('run failed', exc_info=e)
-        sys.exit(e.returncode)
-    except sp.SubprocessError as e:
-        logger.exception('sbatch failed', exc_info=e)
-        sys.exit(f'{e.args}')
-    if parsable:
-        return res.stdout.decode().strip(), res.stderr.decode().strip()
-    else:
-        return res.stdout.decode(), res.stderr.decode()
-
-
-def singularity_run(args: List[str], container, overlay=None, enable_nv=False, *a, **k):
-    logger = logging.getLogger('pipeline-common')
-    cmd = ['singularity', 'run']
-    if overlay is not None:
-        cmd.extend(['--overlay', str(overlay)])
-    if enable_nv:
-        cmd.append('--nv')
-    cmd.append(str(container))
-    cmd.extend(args)
-    logger.debug(f'running command: \'{" ".join(cmd)}\'')
-    try:
-        sp.run(cmd, check=True)
-    except sp.SubprocessError as e:
-        logger.exception('singularity run failed', exc_info=e)
-        sys.exit(f'{e.args}')
 
 
 def find_n(directory: Path, pattern, cnt=1) -> Tuple[

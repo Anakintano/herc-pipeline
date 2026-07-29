@@ -23,14 +23,18 @@ results.
 
 ## Schema version
 
-`schema_version` is a semver string starting at `"1.0"`. Bump the minor when
-adding optional fields; bump the major when changing required ones.
+`schema_version` is a semver string. Bump the minor when adding optional
+fields; bump the major when changing required ones. The current version is
+`"2.0"`: the reconstruction pipeline was reworked (orient/center via
+`pgs-sfm-orient`, IR940 retexture) and the registration pipeline switched from
+`rt_register` to `pgs-calibrate`/`pgs-retexture`, renaming the registration
+`outputs` keys.
 
 ## Top-level structure
 
 ```json
 {
-  "schema_version": "1.0",
+  "schema_version": "2.0",
   "dataset_type": "pgs_processed | spectral_processed | registration | web",
   "uuid": "<random UUID v4 generated at job start>",
   "created_at": "<ISO 8601 UTC at job start>",
@@ -89,8 +93,8 @@ Array of input datasets, in the order the pipeline took them.
 ```
 
 - `role` distinguishes inputs in multi-parent pipelines
-  (`pgs` and `spectral` for registration; `spectral` and `registration` for
-  webify).
+  (`pgs` and `spectral` for registration; `spectral`, `registration`, and `pgs`
+  for webify — webify reads the PGS dataset for the IR940 mesh variant).
 - `uuid` is read from the parent's metadata. For raw parents it comes from
   `scan.uuid`; for processed parents it comes from top-level `uuid`.
 - `path` is the parent dataset's last two path components, giving the dataset
@@ -175,8 +179,25 @@ config_file              path string to pgs-recon config (file's contents are
                          saved into the output directory by pgs-recon itself)
 convert_args             resolved list of pgs-convert enhancement args
 ground_plane_removal     bool
-gp_scale                 float
+gp_scale                 float | null (null when no pre-removal scale applied)
 gp_threshold             float | null
+mvg_autoscale            bool (scale MVG scene to real-world units via the
+                         detected sample square)
+mvg_marker_size          float | null (sample square ArUco marker size in cm;
+                         null when mvg_autoscale is false)
+autoscale_method         "sample-square" | null (null when mvg_autoscale is
+                         false)
+ir940_stretch            ImageMagick stretch applied to the IR940 band before
+                         retexturing (hardcoded constant)
+ir940_convert_args       resolved pgs-convert args for the IR940 band (primary
+                         convert_args plus ir940_stretch)
+depth_preview_colormap   colormap applied to the depth preview by
+                         pgs-depth-preview (hardcoded, "viridis")
+depth_preview_clip_percentiles
+                         [low, high] percentile range stretched across the
+                         colormap (hardcoded). Taken over the valid pixels of
+                         each depth map, so preview colors are not comparable
+                         between datasets
 ```
 
 **`pipeline_spectral` →**
@@ -189,8 +210,11 @@ enhancement_passes       list of {suffix, input_glob, args} — one entry per
 
 **`pipeline_registration` →**
 ```
-mask_open_iterations     int
 output_stem              filename stem string
+focal_length             float (known spectral-camera focal in pixels, passed
+                         to pgs-calibrate --focal-length)
+ir_diff_enhancement      enhancement pass targeted by the IR alignment diff
+                         (hardcoded, e.g. "FE1")
 skip_uuid_mismatch       bool (also reflected in top-level overrides)
 ```
 
@@ -199,9 +223,11 @@ skip_uuid_mismatch       bool (also reflected in top-level overrides)
 group_title              string
 item_title               string
 skip_uuid_mismatch       bool (also reflected in top-level overrides)
-image_resolutions        ["full", 4092, 2048, 1024, 800, 640]   (hardcoded)
+image_resolutions        ["full", 2048, 1024, 640]              (hardcoded)
 image_quality            95                                     (hardcoded)
-voyager_preppy_args      ["--keep-tmp"]                         (hardcoded)
+preppy_args              ["--keep-tmp"]                         (hardcoded)
+mesh_units               "cm"                                   (hardcoded)
+rgb_nodata_fill          "#000000"                              (hardcoded)
 ```
 
 ### `outputs`
@@ -217,15 +243,25 @@ Paths are relative to the directory containing `metadata.json` (i.e., the
 
 #### Per-pipeline `outputs` contents
 
-**`pgs_processed` →** `final_mesh`, `centered_original_mesh`,
-`intermediate_archive`.
+**`pgs_processed` →** `final_mesh` (reordered), `centered_original_mesh`,
+`ir940_mesh`, `depth_map`, `depth_map_preview`, `intermediate_archive`.
+
+`depth_map` is the full-bit-depth float TIFF and is the artifact to measure
+against. `depth_map_preview` is an 8bpc colormapped RGBA PNG rendered from it
+by `pgs-depth-preview`, for human inspection only, with two properties worth
+knowing before reading anything off it:
+
+- Its ramp is percentile-clipped per dataset, so equal colors in two previews
+  do not mean equal depths.
+- Depth maps carry NaN where a texel has no surface (~9% of a real sample), and
+  those pixels are fully transparent in the preview rather than colormapped, so
+  no-data does not masquerade as the shallowest measured depth.
 
 **`spectral_processed` →** `color_image`, `normalized_images` (list),
 `enhanced_images` (list). No intermediate archive.
 
-**`registration` →** `pgs_mesh`, `rgb_mesh`, `spectral_meshes` (list),
-`eval_image`, `eval_diff`, `intermediate_archive`.
+**`registration` →** `spectral_rgb_mesh`, `spectral_ir_meshes` (list),
+`rgb_alignment_diff`, `ir_alignment_diff`, `intermediate_archive`.
 
 **`web` →** `voyager_package` (list — recursive enumeration of every file in
-`voyager/`), `web_jpgs` (list of `jpg/*.jpg`), `web_webps` (list of
-`webp/*.webp`), `intermediate_archive`.
+`voyager/`), `web_jpgs` (list of `jpg/*.jpg`), `intermediate_archive`.
