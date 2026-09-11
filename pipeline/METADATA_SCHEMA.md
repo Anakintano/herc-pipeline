@@ -1,36 +1,40 @@
-# Processed Dataset Metadata Schema
+# Processed dataset metadata schema
 
 Every processed dataset directory produced by `pipeline_*.py` contains a
-`metadata.json` file at its root describing what the dataset is, where it came
-from, and how it was made.
+`metadata.json` at its root: the canonical on-disk record of what the dataset is,
+where it came from, and how it was made. Catalog databases are populated from it,
+and operators use it to trace provenance and debug bad results.
 
-This file is the canonical on-disk record of the dataset. Catalog databases are
-populated from it, and operators use it to trace provenance and debug bad
-results.
+## Lifecycle
 
-## File location and lifecycle
-
-- The file lives at `<processed_dir>/metadata.json`.
-- A pipeline writes `metadata.json.tmp` into its `working_dir` at job start
-  with `complete: false` and everything knowable up front (UUID, parents,
-  sample, parameters, software, environment).
-- After all processing steps finish, the pipeline hashes its outputs, fills in
-  `outputs`/`completed_at`/`duration_seconds`, sets `complete: true`, writes
-  `working_dir/metadata.json` atomically, then deletes `metadata.json.tmp`.
-- The final `metadata.json` is rsynced into `processed_dir` along with the
-  rest of the dataset contents. Failed jobs leave their `metadata.json.tmp` in
-  `working_dir` for forensic inspection and never populate `processed_dir`.
+- A pipeline writes `working_dir/metadata.json` at job start with
+  `complete: false` and everything knowable up front (UUID, parents, sample,
+  parameters, software, environment). Every write is atomic (temp file +
+  `os.replace`), so a reader never sees half a record.
+- A pipeline split across several Slurm jobs (`pipeline_recon.py --stage`) keeps
+  that file as its handoff: each job appends to `environment.stages` and rewrites
+  it; only the last job finalizes.
+- After all steps finish the pipeline hashes its outputs, fills in
+  `outputs`/`completed_at`/`duration_seconds`/`compute_seconds`, and sets
+  `complete: true`. The file does not move — `complete` is what says the record
+  describes a finished dataset.
+- The finished file is rsynced into `processed_dir` with the rest of the dataset.
+  **Failed jobs leave theirs — `complete: false` — in `working_dir`** for forensic
+  inspection, and never populate `processed_dir`.
 
 ## Schema version
 
-`schema_version` is a semver string. Bump the minor when adding optional
-fields; bump the major when changing required ones. The current version is
-`"2.0"`: the reconstruction pipeline was reworked (orient/center via
-`pgs-sfm-orient`, IR940 retexture) and the registration pipeline switched from
-`rt_register` to `pgs-calibrate`/`pgs-retexture`, renaming the registration
-`outputs` keys.
+`schema_version` is a semver string. Bump the minor when adding optional fields,
+the major when changing required ones.
 
-## Top-level structure
+Current version is **`"2.0"`**, still unreleased. Because it is an alpha, several
+changes have landed without a bump: the `environment.stages` list replacing
+`slurm_job_id`/`slurm_node` scalars, `compute_seconds`, `parents[].path` becoming
+data-root-relative, `ir940_stretch` being dropped from `pipeline_recon`'s
+`processing_params`, and `filter_cc_area` being added to it. A record without
+`filter_cc_area` was filtered to the single largest component.
+
+## Top level
 
 ```json
 {
@@ -40,6 +44,7 @@ fields; bump the major when changing required ones. The current version is
   "created_at": "<ISO 8601 UTC at job start>",
   "completed_at": "<ISO 8601 UTC at job end, or null if complete is false>",
   "duration_seconds": 1234,
+  "compute_seconds": 1180,
   "complete": true,
   "overrides": ["skip_uuid_mismatch"],
   "parents": [...],
@@ -51,35 +56,17 @@ fields; bump the major when changing required ones. The current version is
 }
 ```
 
-### `dataset_type`
-
-Enum identifying the kind of processed dataset. Possible values:
-
-| Value                | Producer                  |
-|----------------------|---------------------------|
-| `pgs_processed`      | `pipeline_recon.py`       |
-| `spectral_processed` | `pipeline_spectral.py`    |
-| `registration`       | `pipeline_registration.py`|
-| `web`                | `pipeline_webify.py`      |
-
-Raw input datasets (PGS and spectral scans) are referenced by parents with
-synthetic types `pgs_raw` and `spectral_raw`; the raw datasets themselves do
-not yet carry this schema's `dataset_type` field.
-
-### `uuid`
-
-Random UUID v4 generated at job start. New on every run; reruns with the same
-`--name` overwrite both the directory and the UUID.
-
-### `overrides`
-
-A list of override-flag names that were active during this run. Surfaces to
-auditors that a result was produced with a non-default-safety setting (e.g.,
-`skip_uuid_mismatch`). Empty list if no overrides were used.
+| field | |
+|---|---|
+| `dataset_type` | `pgs_processed` (`pipeline_recon.py`), `spectral_processed` (`pipeline_spectral.py`), `registration` (`pipeline_registration.py`), `web` (`pipeline_webify.py`). Raw inputs are referenced by parents with synthetic types `pgs_raw` / `spectral_raw`; the raw datasets do not yet carry this field themselves |
+| `uuid` | random UUID v4, new on every run. A rerun with the same `--name` overwrites both the directory and the UUID |
+| `duration_seconds` | wall clock, `created_at` → `completed_at`. For a staged pipeline this includes queue waits, so it can be much larger than the compute it paid for |
+| `compute_seconds` | sum of `environment.stages[].elapsed_seconds` — time inside a job. `null` when no stage entry has a usable elapsed time |
+| `overrides` | override-flag names active during the run (e.g. `skip_uuid_mismatch`), so an auditor sees a result produced with a non-default safety setting. Empty list if none |
 
 ### `parents`
 
-Array of input datasets, in the order the pipeline took them.
+Input datasets, in the order the pipeline took them.
 
 ```json
 [
@@ -87,28 +74,33 @@ Array of input datasets, in the order the pipeline took them.
     "role": "pgs",
     "uuid": "045eac4b-8253-582e-bbd3-3ef9d1e859c9",
     "dataset_type": "pgs_processed",
-    "path": "PGS/<dataset_name>"
+    "path": "Processed/PHerc0037/PGS/<dataset_name>"
   }
 ]
 ```
 
-- `role` distinguishes inputs in multi-parent pipelines
-  (`pgs` and `spectral` for registration; `spectral`, `registration`, and `pgs`
-  for webify — webify reads the PGS dataset for the IR940 mesh variant).
-- `uuid` is read from the parent's metadata. For raw parents it comes from
-  `scan.uuid`; for processed parents it comes from top-level `uuid`.
-- `path` is the parent dataset's last two path components, giving the dataset
-  directory plus its containing Daily folder for time context.
+- `role` distinguishes inputs in multi-parent pipelines: `pgs` and `spectral` for
+  registration; `spectral`, `registration` and `pgs` for webify, which reads the
+  PGS dataset for the IR940 mesh variant.
+- `uuid` comes from the parent's metadata — `scan.uuid` for raw parents, top-level
+  `uuid` for processed ones.
+- `path` is **relative to the data root**, for raw and processed parents alike
+  (`Dailies/20240612_PHerc37_Cr2_PGS`, `Processed/PHerc0037/PGS/<name>`). The
+  cluster and archive trees mirror each other, so that one string resolves on
+  either endpoint, and it is the same spelling used in the saved config and in
+  hercdb. A parent not under the data root at all — a standalone stage run with a
+  custom `--processed-root` — falls back to its last two components, which is what
+  this field held before the object-scoped layout; such a record reads as
+  `PGS/<dataset_name>`.
 
 ### `sample`
 
-Copied verbatim from the parent's `sample` block. For multi-parent pipelines
-(registration, webify), the canonical sample is taken from the first parent in
-role order (`pgs` for registration, `registration` for webify). The pipeline
-hard-fails on mismatched `EduceLab UUID` between parents unless
-`--skip-uuid-mismatch` is set; the failure message is line-prefixed
+Copied verbatim from the parent's `sample` block. For multi-parent pipelines the
+canonical sample is the first parent in role order (`pgs` for registration,
+`registration` for webify). Mismatched `EduceLab UUID` between parents is a hard
+failure unless `--skip-uuid-mismatch` is set; the message is line-prefixed
 `SAMPLE_MISMATCH ` followed by a JSON payload listing each parent's UUID, so
-that automation can parse it.
+automation can parse it.
 
 ### `software`
 
@@ -131,26 +123,74 @@ that automation can parse it.
 }
 ```
 
-- `pipeline.name` is the script's filename without extension.
-- Git info comes from the `acquisition-workflow` repo. `git_dirty` is `true`
-  when `git status --porcelain` is non-empty. Any field may be `null` if the
-  repo is unavailable.
-- Container `path` and `sha256` identify each `.sif` used. Overlay is `null`
-  when none is in use.
+`pipeline.name` is the script's filename without extension. Git info is the
+`acquisition-workflow` repo's; `git_dirty` is `true` when `git status --porcelain`
+is non-empty, and any field may be `null` if the repo is unavailable. `overlay` is
+`null` when none is in use.
 
 ### `environment`
 
 ```json
 {
-  "slurm_job_id": "12345",
-  "slurm_node": "node042",
-  "uber_job_id": "uber-ab12cd34"
+  "uber_job_id": "uber-ab12cd34",
+  "stages": [
+    {
+      "stage": "calibrate",
+      "slurm_job_id": "12345",
+      "slurm_node": "node042",
+      "started": "2026-07-30T11:02:14Z",
+      "finished": "2026-07-30T14:31:07Z",
+      "elapsed_seconds": 12533,
+      "peak_rss_kb": 13421772,
+      "argv": ["pipeline_recon.py", "-i", "...", "--stage", "calibrate"],
+      "git_commit": "ab896ee..."
+    }
+  ],
+  "recon_stages": [
+    {
+      "stage": "refine",
+      "status": "complete",
+      "started": "2026-07-30T15:04:02Z",
+      "finished": "2026-07-30T19:44:51Z",
+      "elapsed_s": 16849.3,
+      "max_rss": 159383552,
+      "max_rss_units": "kb",
+      "max_rss_exact": true
+    }
+  ]
 }
 ```
 
-`uber_job_id` is `null` when the pipeline was invoked outside of an uber-job.
-SLURM fields are the literal string `"n/a"` when the pipeline runs outside of
-SLURM.
+`uber_job_id` is `null` when the pipeline ran outside an uber-job.
+
+**`stages`** has one entry per Slurm job that worked on the dataset, appended in
+order and never replaced — a stage that failed and was resubmitted leaves both
+attempts on the record. `stage` is `null` when a single job ran the whole pipeline
+(everything except a staged `pipeline_recon.py` run). Slurm fields are the literal
+string `"n/a"` outside Slurm. `git_commit` is per entry because a multi-day chain
+can straddle a repo update.
+
+**`finished: null` on the newest entry** means that job died without running Python
+again — an OOM kill, a time limit, a `scancel`, or a node failure. On an earlier
+entry it means the same for an attempt that was later retried.
+
+**`peak_rss_kb`** is the peak RSS of the heaviest container process tree the job
+ran, measured with `wait4` (`common.run_container`). It is the quantity Slurm
+enforces `--mem` against and reports as `sacct` MaxRSS, so it is directly
+comparable to `pipeline_recon.RECON_STAGES` — unlike the VmPeak the OpenMVS tools
+print, which counts address space. `null` when the job ran no container, or ran on
+a platform without `wait4`.
+
+**`recon_stages`** (`pgs_processed` only) is copied out of `pgs-recon.json` before
+that file is packaged into `intermediate.tar.gz`, so the cost of each
+reconstruction stage stays with the dataset. The keys and units are pgs-recon's:
+`max_rss_units` says whether `max_rss` is `kb` or `bytes`, and `max_rss_exact` is
+false when the peak is a high-water mark shared with another stage in the same job.
+
+The `coarsen` entry additionally carries `input_faces`, `target_faces`,
+`achieved_faces` and `achieved_ratio`, which no other stage records. They are that
+stage's drift canary: `achieved_ratio` moving off `0.375` is how a rig or
+`--densify-resolution-level` change shows up.
 
 ### `parameters`
 
@@ -164,104 +204,84 @@ SLURM.
 }
 ```
 
-- `processing` is a curated, per-pipeline view of the science-relevant
-  parameters. It includes hardcoded constants that affect the output (e.g., the
-  spectral pipeline's E1–E4 ImageMagick arg sets), not only CLI knobs.
-- `invocation.argv` captures the original argv (including the script name).
-- `invocation.explicit_args` is the list of argparse dest names that were
-  explicitly passed; everything else came from defaults.
+`processing` is a curated, per-pipeline view of the science-relevant parameters,
+including hardcoded constants that affect the output — not only CLI knobs.
+`invocation.argv` is the original argv including the script name;
+`explicit_args` lists the argparse dest names actually passed, so everything else
+came from defaults.
 
-#### Per-pipeline `processing` contents
+#### `pipeline_recon`
 
-**`pipeline_recon` →**
-```
-config_file              path string to pgs-recon config (file's contents are
-                         saved into the output directory by pgs-recon itself)
-convert_args             resolved list of pgs-convert enhancement args
-ground_plane_removal     bool
-gp_scale                 float | null (null when no pre-removal scale applied)
-gp_threshold             float | null
-mvg_autoscale            bool (scale MVG scene to real-world units via the
-                         detected sample square)
-mvg_marker_size          float | null (sample square ArUco marker size in cm;
-                         null when mvg_autoscale is false)
-autoscale_method         "sample-square" | null (null when mvg_autoscale is
-                         false)
-ir940_stretch            ImageMagick stretch applied to the IR940 band before
-                         retexturing (hardcoded constant)
-ir940_convert_args       resolved pgs-convert args for the IR940 band (primary
-                         convert_args plus ir940_stretch)
-depth_preview_colormap   colormap applied to the depth preview by
-                         pgs-depth-preview (hardcoded, "viridis")
-depth_preview_clip_percentiles
-                         [low, high] percentile range stretched across the
-                         colormap (hardcoded). Taken over the valid pixels of
-                         each depth map, so preview colors are not comparable
-                         between datasets
-```
+| key | |
+|---|---|
+| `config_file` | path to the pgs-recon config (its contents are saved into the output directory by pgs-recon itself) |
+| `convert_args` | resolved `pgs-convert` enhancement args for the primary band the reconstruction solves from |
+| `ir940_convert_args` | the same for the IR940 band the mesh is textured from. Independent of `convert_args` |
+| `ground_plane_removal` | bool |
+| `gp_scale`, `gp_threshold` | float or `null` |
+| `filter_cc_area` | cm². Connected components under this surface area are dropped by whichever filter ran; `0` kept every component. **Not a component count** — several components are legitimate output |
+| `mvg_autoscale` | bool — scale the MVG scene to real-world units via the detected sample square |
+| `mvg_marker_size` | sample square ArUco marker size in cm; `null` when `mvg_autoscale` is false |
+| `autoscale_method` | `"sample-square"` or `null` |
+| `mvs_densify`, `mvs_refine`, `mvs_coarsen` | bools. **All three change which pgs-recon stages exist**, and so which stage jobs a staged run queues. `mvs_coarsen` is recorded as *asked for*: without `mvs_refine` there is no coarsen stage whatever it says |
+| `depth_preview_colormap` | hardcoded, `"viridis"` |
+| `depth_preview_clip_percentiles` | hardcoded `[low, high]` stretched across the colormap. Taken over each depth map's valid pixels, so preview colors are **not** comparable between datasets |
 
-**`pipeline_spectral` →**
-```
-backend                  "singularity" | "local"
-normalize_args           ["-normalize"]
-enhancement_passes       list of {suffix, input_glob, args} — one entry per
-                         hardcoded E1/E2/E3/E4 pass
-```
+The decimate block (`mvs_decimate`, `decimate_ratio`, `decimate_max_error`,
+`decimate_max_faces`) is recorded as resolved, so a dataset records the target it
+was given as well as the one it hit.
 
-**`pipeline_registration` →**
-```
-output_stem              filename stem string
-focal_length             float (known spectral-camera focal in pixels, passed
-                         to pgs-calibrate --focal-length)
-ir_diff_enhancement      enhancement pass targeted by the IR alignment diff
-                         (hardcoded, e.g. "FE1")
-skip_uuid_mismatch       bool (also reflected in top-level overrides)
-```
+#### `pipeline_spectral`
 
-**`pipeline_webify` →**
-```
-group_title              string
-item_title               string
-skip_uuid_mismatch       bool (also reflected in top-level overrides)
-image_resolutions        ["full", 2048, 1024, 640]              (hardcoded)
-image_quality            95                                     (hardcoded)
-preppy_args              ["--keep-tmp"]                         (hardcoded)
-mesh_units               "cm"                                   (hardcoded)
-rgb_nodata_fill          "#000000"                              (hardcoded)
-```
+| key | |
+|---|---|
+| `backend` | `"singularity"` (always; the stage runs containerized) |
+| `normalize_args` | `["-normalize"]` |
+| `enhancement_passes` | list of `{suffix, input_glob, args}` — one per hardcoded E1/E2/E3/E4 pass |
+
+#### `pipeline_registration`
+
+| key | |
+|---|---|
+| `output_stem` | filename stem |
+| `focal_length` | known spectral-camera focal in pixels, passed to `pgs-calibrate --focal-length` |
+| `ir_diff_enhancement` | enhancement pass targeted by the IR alignment diff (hardcoded, e.g. `"FE1"`) |
+| `skip_uuid_mismatch` | bool, also in top-level `overrides` |
+
+#### `pipeline_webify`
+
+| key | |
+|---|---|
+| `group_title`, `item_title` | strings |
+| `skip_uuid_mismatch` | bool, also in top-level `overrides` |
+| `image_resolutions` | hardcoded `["full", 2048, 1024, 640]` |
+| `image_quality` | hardcoded `95` |
+| `preppy_args` | hardcoded `["--keep-tmp"]` |
+| `mesh_units` | hardcoded `"cm"` |
+| `rgb_nodata_fill` | hardcoded `"#000000"` |
 
 ### `outputs`
 
-Semantic labels per pipeline. Every leaf entry is an object:
+Semantic labels per pipeline. Every leaf entry is an object, with paths relative to
+the directory containing `metadata.json`; lists of files are arrays of these.
 
 ```json
 { "path": "Processed/foo.tif", "size_bytes": 12345, "sha256": "<hex>" }
 ```
 
-Paths are relative to the directory containing `metadata.json` (i.e., the
-`processed_dir`). Lists of files are arrays of these entries.
+| `dataset_type` | keys |
+|---|---|
+| `pgs_processed` | `final_mesh` (reordered), `centered_original_mesh`, `ir940_mesh`, `depth_map`, `depth_map_preview`, `intermediate_archive` |
+| `spectral_processed` | `color_image`, `normalized_images` (list), `enhanced_images` (list). No intermediate archive |
+| `registration` | `spectral_rgb_mesh`, `spectral_ir_meshes` (list), `rgb_alignment_diff`, `ir_alignment_diff`, `intermediate_archive` |
+| `web` | `voyager_package` (list — recursive enumeration of everything in `voyager/`), `web_jpgs` (list of `jpg/*.jpg`), `intermediate_archive` |
 
-#### Per-pipeline `outputs` contents
+**`depth_map` is the full-bit-depth float TIFF and is the artifact to measure
+against.** `depth_map_preview` is an 8bpc colormapped RGBA PNG rendered from it by
+`pgs-depth-preview`, for human inspection only:
 
-**`pgs_processed` →** `final_mesh` (reordered), `centered_original_mesh`,
-`ir940_mesh`, `depth_map`, `depth_map_preview`, `intermediate_archive`.
-
-`depth_map` is the full-bit-depth float TIFF and is the artifact to measure
-against. `depth_map_preview` is an 8bpc colormapped RGBA PNG rendered from it
-by `pgs-depth-preview`, for human inspection only, with two properties worth
-knowing before reading anything off it:
-
-- Its ramp is percentile-clipped per dataset, so equal colors in two previews
-  do not mean equal depths.
-- Depth maps carry NaN where a texel has no surface (~9% of a real sample), and
-  those pixels are fully transparent in the preview rather than colormapped, so
-  no-data does not masquerade as the shallowest measured depth.
-
-**`spectral_processed` →** `color_image`, `normalized_images` (list),
-`enhanced_images` (list). No intermediate archive.
-
-**`registration` →** `spectral_rgb_mesh`, `spectral_ir_meshes` (list),
-`rgb_alignment_diff`, `ir_alignment_diff`, `intermediate_archive`.
-
-**`web` →** `voyager_package` (list — recursive enumeration of every file in
-`voyager/`), `web_jpgs` (list of `jpg/*.jpg`), `intermediate_archive`.
+- its ramp is percentile-clipped **per dataset**, so equal colors in two previews
+  do not mean equal depths;
+- depth maps carry NaN where a texel has no surface (~9% of a real sample), and
+  those pixels are fully transparent rather than colormapped, so no-data does not
+  masquerade as the shallowest measured depth.

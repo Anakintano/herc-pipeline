@@ -10,25 +10,19 @@ from educelab.hpc.slurm import add_cwd_to_path
 # add cwd to path so the local cluster/common modules import under slurm
 add_cwd_to_path()
 import cluster
-from common import (setup_logging, load_config_file, save_config_file,
-                    LOG_DIR, SHARED_DIR)
+from common import (setup_logging, load_config_file, default_stages,
+                    Layout, UBER_STAGES)
+# Module-qualified for the package-internal helpers (leading underscore),
+# imported by name for the rest -- the same split submit_spectral_pipeline.py uses.
+import submit_uber_pipeline as uber
 from submit_uber_pipeline import (checkboxlist_prompt, in_range, queue_pipeline,
-                                  prompt_save_configs)
+                                  print_pipelines, prompt_save_configs,
+                                  run_batch)
 from educelab.globus import config as globus_config, login as globus_login
-from time import sleep
 
 
 def config_name(cfg):
     return f'{cfg["group_title"]}, {cfg["item_title"]}'
-
-
-def print_configs(cfgs):
-    print('--------------')
-    print('Configurations')
-    print('--------------')
-    for i, p in enumerate(cfgs):
-        print(f'{i + 1: 3}) {p["group_title"]}, {p["item_title"]}')
-    print()
 
 
 def validate_main_opts(s: str) -> bool:
@@ -43,8 +37,8 @@ def validate_edit_opts(s: str) -> bool:
 
 
 def validate_edit_meta_opts(s: str) -> bool:
-    return s.lower().strip() in ('p', 'pipeline', 'g', 'group', 'i', 'item',
-                                 'c', 'cancel')
+    return s.lower().strip() in ('p', 'pipeline', 'o', 'object', 'g', 'group',
+                                 'i', 'item', 'c', 'cancel')
 
 
 def validate_edit_flag_opts(s: str) -> bool:
@@ -54,10 +48,9 @@ def validate_edit_flag_opts(s: str) -> bool:
 
 _ERR_BADOPT = 'Unrecognized option.'
 _ERR_RANGE = 'Value not in range.'
-_STAGE_KEYS = ('staging', 'pgs', 'spec', 'reg', 'prep', 'archive')
-_STAGE_REQ = ('staging', 'archive')
-_STAGE_LABELS = ('Staging', 'PGS', 'Spectral', 'Registration', 'Web prep',
-                 'Archive')
+# Stage keys that may not be disabled. Derived from the shared table; cleared
+# by --admin-mode (see main()).
+_STAGE_REQ = tuple(s.key for s in UBER_STAGES if s.required)
 
 
 def edit_flags(label, flags):
@@ -137,17 +130,21 @@ def edit_cfg(cfg):
         print('-' * len(msg))
         print('METADATA')
         print(f'  Pipeline name: {cfg["pipeline_name"]}')
+        print(f'  Object name: {cfg.get("object_name") or "(derived)"}')
         print(f'  Group title: {cfg["group_title"]}')
         print(f'  Item title: {cfg["item_title"]}')
         print(f'  Pipeline ID: {cfg.get("uber_job_id", None)}')
         print(f'{"STAGE": <25}DATASET')
-        for idx, (label, (stage, val)) in enumerate(
-                zip(_STAGE_LABELS, cfg['stages'].items())):
-            prefix = '*' if val["enabled"] else ' '
+        for idx, st in enumerate(UBER_STAGES):
+            prefix = '*' if cfg['stages'][st.key]['enabled'] else ' '
             suffix = ''
-            if stage in ('pgs', 'spec', 'reg', 'prep'):
-                suffix = cfg.get(f'{stage}_out_name', '---')
-            print(f'  [{prefix}] {idx + 1}) {label: <16}{suffix}')
+            if st.dataset:
+                # `*_out_name` is the pre-object-layout spelling: a bare dataset
+                # name rather than a data-root-relative path. Show whichever the
+                # config carries, since queue_pipeline() reads either.
+                suffix = (cfg.get(f'{st.key}_out_path')
+                          or cfg.get(f'{st.key}_out_name') or '---')
+            print(f'  [{prefix}] {idx + 1}) {st.label: <16}{suffix}')
 
         res = prompt('[M]etadata, [S]tages, [D]atasets, [F]lags, '
                      '[A]ccept, or [C]ancel? ',
@@ -161,18 +158,33 @@ def edit_cfg(cfg):
             break
 
         elif res in ('a', 'accept'):
+            # This editor bypasses pipeline_from_config() entirely, so it is the
+            # only gate an edited config passes through. Refuse the edit rather
+            # than let a blank object name reach queue_pipeline() -- which queues
+            # one pipeline at a time, so failing there would leave the earlier
+            # pipelines of the batch already in the scheduler.
+            try:
+                uber._require_object_name(cfg.get('object_name'),
+                                          cfg.get('group_title'))
+            except ValueError as e:
+                print(f'ERROR: {e}')
+                continue
             print('Saving edits.')
             break
 
         elif res in ('m', 'metadata'):
             res = prompt(
-                '[P]ipeline name, [G]roup title, [I]tem title, or [C]ancel? ',
+                '[P]ipeline name, [O]bject name, [G]roup title, [I]tem title, '
+                'or [C]ancel? ',
                 validator=Validator.from_callable(validate_edit_meta_opts,
                                                   error_message=_ERR_BADOPT))
             res = res.lower().strip()
             if res in ('p', 'pipeline'):
                 key = 'pipeline_name'
                 label = 'pipeline name'
+            elif res in ('o', 'object'):
+                key = 'object_name'
+                label = 'object name'
             elif res in ('g', 'group'):
                 key = 'group_title'
                 label = 'group title'
@@ -182,40 +194,57 @@ def edit_cfg(cfg):
             else:
                 continue
 
-            val = prompt(f'Edit {label}: ', default=cfg[key])
+            # .get(): a config predating object_name has no such key, and the
+            # editor is where you supply one.
+            val = prompt(f'Edit {label}: ', default=cfg.get(key) or '')
             cfg[key] = val.strip()
             print(f'Updated {label} to "{cfg[key]}"')
 
         elif res in ('s', 'stages'):
-            vals = tuple(zip(cfg['stages'].keys(), _STAGE_LABELS))
-            defaults = [k for k in cfg['stages'].keys() if
-                        cfg['stages'][k]['enabled']]
+            vals = tuple((s.key, s.label) for s in UBER_STAGES)
+            defaults = [s.key for s in UBER_STAGES
+                        if cfg['stages'][s.key]['enabled']]
             selected = checkboxlist_prompt(
                 'Select enabled stages [SPACE to select, ENTER to accept]:',
                 values=vals, default=defaults)
-            for key in cfg['stages'].keys():
-                cfg['stages'][key]['enabled'] = (
-                        key in selected or key in _STAGE_REQ)
+            for s in UBER_STAGES:
+                cfg['stages'][s.key]['enabled'] = (
+                        s.key in selected or s.key in _STAGE_REQ)
 
         elif res in ('d', 'datasets'):
-            l, h = 2, 5
-            validator = Validator.from_callable(in_range(l, h), error_message=_ERR_RANGE)
+            # Numbered as in the table printed above, but only the stages that
+            # own a dataset are selectable -- validated against the table so a
+            # new stage cannot leave a stale range behind.
+            choices = {i + 1: s for i, s in enumerate(UBER_STAGES) if s.dataset}
+            l, h = min(choices), max(choices)
+            validator = Validator.from_callable(
+                lambda v: v.strip().isdigit() and int(v) in choices,
+                error_message=_ERR_RANGE)
             idx = int(prompt(f'Select stage [{l}-{h}]: ', validator=validator))
-            key = _STAGE_KEYS[idx - 1]
-            key = f'{key}_out_name'
-            label = _STAGE_LABELS[idx - 1]
-            current_val = cfg.get(key, '')
-            new_val = prompt(f'Enter existing {label} dataset name: ', default=current_val)
+            stage = choices[idx].key
+            key = f'{stage}_out_path'
+            legacy_key = f'{stage}_out_name'
+            label = choices[idx].label
+            # A data-root-relative path, not a bare name: it is read verbatim, so
+            # it can name a dataset in the old flat tree or in the object-scoped
+            # one, whichever the dataset is actually in.
+            current_val = cfg.get(key) or ''
+            new_val = prompt(f'Enter existing {label} dataset path '
+                             f'(e.g. Processed/PHerc0037/PGS/<dataset>): ',
+                             default=current_val)
             cfg[key] = new_val.strip()
+            # Drop the pre-object-layout key so the config carries one answer.
+            # queue_pipeline() prefers `*_out_path`, so leaving it would only make
+            # the display disagree with what runs.
+            cfg.pop(legacy_key, None)
 
         elif res in ('f', 'flags'):
-            l, h = 1, len(_STAGE_KEYS)
+            l, h = 1, len(UBER_STAGES)
             validator = Validator.from_callable(in_range(l, h), error_message=_ERR_RANGE)
             idx = int(prompt(f'Select stage [{l}-{h}]: ', validator=validator))
-            key = _STAGE_KEYS[idx - 1]
-            label = _STAGE_LABELS[idx - 1]
-            f = edit_flags(label, cfg['stages'][key]['flags'])
-            cfg['stages'][key]['flags'] = f
+            st = UBER_STAGES[idx - 1]
+            f = edit_flags(st.label, cfg['stages'][st.key]['flags'])
+            cfg['stages'][st.key]['flags'] = f
 
     return cfg
 
@@ -252,10 +281,12 @@ def main():
     args = parser.parse_args()
     setup_logging(args.log_level, exclude=['neo4j', 'asyncio', 'globus_sdk'])
 
-    # Honor --cluster (falls back to $EL_CLUSTER / active key) and pin it so the
-    # queued worker jobs inherit the same cluster via --export=ALL.
-    cluster.set_active(args.cluster)
-    print(f'Cluster: {cluster.CLUSTER}')
+    # Resolve the cluster once, up front, and pin it so the queued worker jobs
+    # inherit the same one via --export=ALL; see submit_uber_pipeline.main().
+    profile = cluster.load_profile(args.cluster)
+    cluster.export_cluster(profile)
+    layout = Layout(profile)
+    print(f'Cluster: {profile.name}')
 
     # admin mode:
     #  - disable required stages
@@ -271,8 +302,18 @@ def main():
     cfgs = load_config_file(args.config)
     for c in cfgs:
         if 'stages' not in c.keys():
-            c['stages'] = {k: {'enabled': True, 'flags': []} for k in
-                           _STAGE_KEYS}
+            c['stages'] = default_stages()
+    # Batch preflight for the object name, over the whole file and before
+    # anything is queued -- queue_pipeline() runs one pipeline at a time, so a
+    # bad entry N would otherwise leave 1..N-1 in the scheduler. Resolving here
+    # (rather than only validating) also means a pre-object-layout config warns
+    # once, and shows its derived object name in the editor.
+    try:
+        for c in cfgs:
+            c['object_name'] = uber._require_object_name(
+                c.get('object_name'), c.get('group_title'))
+    except ValueError as e:
+        sys.exit(f'ERROR: could not load config file {args.config}: {e}')
     print(f'Loaded {len(cfgs)} pipeline configuration(s).')
     print()
 
@@ -296,7 +337,7 @@ def main():
         if len(pipelines) == 0:
             print('Queue is empty. Exiting.')
             sys.exit(0)
-        print_configs(pipelines)
+        print_pipelines(pipelines, title='Configurations')
 
         validator = Validator.from_callable(validate_main_opts, error_message=_ERR_BADOPT)
         res = prompt('[E]dit, [R]emove, [S]ubmit, or [C]ancel? ', validator=validator)
@@ -338,40 +379,30 @@ def main():
 
     # set up common dirs
     if not args.dry_run:
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-        SHARED_DIR.mkdir(parents=True, exist_ok=True)
+        layout.log_dir.mkdir(parents=True, exist_ok=True)
+        layout.shared_dir.mkdir(parents=True, exist_ok=True)
 
-    # queue pipeline
-    print('Queueing pipelines...')
-    pipeline_ids = []
-    cfgs = []
-    for p in pipelines:
-        print()
+    def queue(p):
         p['use_gpu'] = args.gpu
         p['dry_run'] = args.dry_run
         p['cpu_partition'] = args.cpu_partition
         p['gpu_partition'] = args.gpu_partition
-        p.pop('partition', None)
-        pid, cfg = queue_pipeline(**p)
-        pipeline_ids.append(pid)
-        cfgs.append(cfg)
-        sleep(1)
+        p['layout'] = layout
+        return queue_pipeline(**p)
 
-    # list pipeline IDs
-    if args.list_pipeline_ids:
-        print()
-        print('Pipeline IDs')
-        print('------------')
-        for pid in pipeline_ids:
-            print(pid)
-
-    # save configurations to file (if requested)
-    if save_configs:
-        print()
-        print('Saving configuration file...', end='')
-        save_config_file(cfgs_path, cfgs)
-        print('Done.')
+    run_batch(pipelines, queue,
+              shared_dir=layout.shared_dir,
+              list_pipeline_ids=args.list_pipeline_ids,
+              save_configs=save_configs, cfgs_path=cfgs_path)
 
 
 if __name__ == '__main__':
-    main()
+    # Matches submit_uber_pipeline.py: Ctrl-C at any prompt, and Ctrl-D at a
+    # text one, exit the same way the explicit [C]ancel option does rather than
+    # raising through to a traceback.
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        print()
+        print('Cancelled.')
+        sys.exit(0)

@@ -1,25 +1,22 @@
+#!/usr/bin/env python3
 """Best-effort pipeline-stage status reporting to hercdb (compute-node side).
 
-A pipeline stage script wraps its ``main()`` in ``report_stage(<PROC_TYPE>)``;
-when the stage finishes this updates the matching Process node in hercdb to
-``completed`` (clean exit) or ``failed`` (an exception or a nonzero ``sys.exit``).
+A stage script wraps its ``main()`` in ``report_stage(<PROC_TYPE>)``, which marks
+the matching Process ``completed`` or ``failed`` when the stage finishes. A
+pipeline split across several jobs passes ``final=False`` in every job but the
+last, which reports ``failed`` only: ``update_process_status()`` is keyed by
+``(pipeline_id, proc_type)``, so reports are last-writer-wins and an early
+``completed`` would mark the whole stage done with hours still queued.
 
-It is deliberately **best-effort**: it never raises on its own (a logging or
-network hiccup must not fail the stage's actual processing job), and it is a
-silent no-op when
-status reporting isn't configured -- i.e. when there is no ``UBER_JOB_ID`` (the
-run wasn't launched by the uber pipeline) or no host/token resolvable via
-``hercdb_backend._cfg_val``. ``HERCDB_HOST``/``PORT``/``SCHEME`` are forwarded
-from the submitter's shell into the SLURM job via ``sbatch --export=ALL``, but
-``HERCDB_TOKEN`` deliberately is not (every stage job's environment inherits
-``--export=ALL`` in full, so a forwarded token would be visible via
-``scontrol show job``, core dumps, etc.). Instead the compute node reads the
-token directly from ``~/.hercdb_client.env`` (chmod 600) on shared storage --
-see ``pipeline/README.md``'s hercdb section.
+Also submittable as a job of its own (``sbatch hercdb_status.py PGS failed``),
+which is how the recon chain's failure sentinel posts a failure no stage job
+survived to report.
 
-Hard kills (OOM, timeout, ``scancel``, node failure) terminate the process
-without running any Python, so they leave the Process at ``submitted`` -- that
-stale status is the operator's signal to investigate and fix it manually.
+Deliberately **best-effort**: it never raises, and is a silent no-op when
+reporting isn't configured. ``HERCDB_TOKEN`` is read from
+``~/.hercdb_client.env`` rather than forwarded through ``sbatch --export=ALL``,
+which would expose it via ``scontrol show job``. Hard kills run no Python at all
+and so leave the Process at ``submitted``; see README.md's hercdb section.
 """
 import logging
 import os
@@ -73,20 +70,66 @@ def _report(proc_type, status):
 
 
 @contextmanager
-def report_stage(proc_type):
+def report_stage(proc_type, final=True):
     """Wrap a stage's work; report completed/failed to hercdb on exit.
+
+    ``final=False`` (a job that is one of several making up this proc_type)
+    reports failure only -- see the module docstring for why a non-final job
+    must never report ``completed``.
 
     Re-raises whatever propagated, so the process exit status (and thus SLURM's
     afterok/afternotok dependencies) is unchanged.
     """
+    def done(status):
+        if status == 'completed' and not final:
+            logger.info('not the final job for %s; not reporting completion',
+                        proc_type)
+            return
+        _report(proc_type, status)
+
     try:
         yield
     except SystemExit as e:
         # sys.exit() / sys.exit(0) / sys.exit(None) == success; nonzero == failure.
-        _report(proc_type, 'completed' if e.code in (0, None) else 'failed')
+        done('completed' if e.code in (0, None) else 'failed')
         raise
     except BaseException:
-        _report(proc_type, 'failed')
+        done('failed')
         raise
     else:
-        _report(proc_type, 'completed')
+        done('completed')
+
+
+_CLI_DESCRIPTION = (
+    'Report one status for one proc_type of the pipeline named by '
+    '$UBER_JOB_ID. Exits nonzero after reporting a failure, so that a sentinel '
+    'job submitted with --mail-type=FAIL mails the operator: the whole point '
+    'of such a job is that the pipeline it watches has failed.')
+
+
+def main():
+    """Report one status for one proc_type, as a standalone job."""
+    import argparse
+    from common import setup_logging
+
+    parser = argparse.ArgumentParser(description=_CLI_DESCRIPTION)
+    parser.add_argument('proc_type', help='hercdb Process type, e.g. PGS')
+    parser.add_argument('status', choices=['submitted', 'running', 'completed',
+                                          'failed'])
+    parser.add_argument('--log-level',
+                        choices=['DEBUG', 'INFO', 'WARNING', 'ERROR',
+                                 'CRITICAL'], type=str.upper, default='INFO')
+    args = parser.parse_args()
+    setup_logging(args.log_level)
+    _report(args.proc_type, args.status)
+    if args.status == 'failed':
+        raise SystemExit(1)
+
+
+if __name__ == '__main__':
+    from educelab.hpc.slurm import add_cwd_to_path
+
+    # Submitted as a job, this runs from the pipeline dir with none of the
+    # sibling modules importable yet.
+    add_cwd_to_path()
+    main()

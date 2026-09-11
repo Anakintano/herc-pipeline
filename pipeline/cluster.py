@@ -1,24 +1,30 @@
 """Cluster-specific environment configuration.
 
-Holds the per-cluster Slurm and module settings (accounts, partitions, GPU
-gres, apptainer modules, and the scratch/project roots) so the pipeline can
-move between HPC clusters by switching a profile rather than editing code.
+Per-cluster Slurm and module settings (accounts, partitions, GPU gres, apptainer
+modules, scratch/project roots) so the pipeline moves between clusters by
+switching a profile rather than editing code. Profiles come from a bundled
+``configs/clusters.toml`` with an optional
+``~/.config/educelab-hpc/clusters.toml`` merged on top, per cluster.
+`load_profile()` reads one into a frozen `ClusterProfile`, choosing by the
+explicit ``name`` argument (the submitters' ``--cluster``), then ``$EL_CLUSTER``,
+then the config's ``active`` key.
 
-Profiles are loaded from TOML. A bundled ``configs/clusters.toml`` (beside this
-file) provides the defaults; an optional user file at
-``~/.config/educelab-hpc/clusters.toml`` (or ``$XDG_CONFIG_HOME/...``) is merged
-on top of it, per cluster, so you only specify the keys you want to change.
+A profile is a **value**, fully resolved at construction, and there is
+deliberately no module-level "active profile" to mutate -- what an earlier design
+got wrong, snapshotting paths at ``common``'s import, before any driver had seen
+``--cluster``.
 
-The active cluster is selected by, in order of precedence:
-
-    1. the ``EL_CLUSTER`` environment variable
-    2. the ``active`` key in the merged config
-
-Switching clusters for a run is therefore just ``export EL_CLUSTER=ecc``.
+Resolving is side-effect-free, so a tool can load a profile just to print it. A
+driver that means to hand its cluster down to the jobs it queues says so with
+`export_cluster()`, which writes ``$EL_CLUSTER`` for ``sbatch --export=ALL`` to
+forward. That is the whole contract with the stage jobs, which take no
+``--cluster``: the environment is authoritative about the *cluster*, the
+submitter about *paths*, so the two cannot disagree.
 """
 import os
+from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional, Tuple
 
 try:
     import tomllib
@@ -34,6 +40,11 @@ _REQUIRED_KEYS = (
     'scratch_dir', 'project_dir', 'cpu_account', 'gpu_account',
     'cpu_partition', 'gpu_partition', 'gpu_gres', 'apptainer_modules',
 )
+
+
+def _expand(path_str) -> Path:
+    """Expand ~ and environment variables (e.g. $PROJECT) in a config path."""
+    return Path(os.path.expanduser(os.path.expandvars(path_str)))
 
 
 def _load_toml(path: Path) -> dict:
@@ -88,50 +99,96 @@ def _resolve(name=None):
     return cluster, profile
 
 
-# Configuration constants for the active cluster. Predeclared so the names and
-# their types are visible to readers and tooling; populated by set_active(),
-# which is invoked at import (and again by the drivers to honor --cluster).
-CLUSTER: str = ''
-SCRATCH_DIR: str = ''
-PROJECT_DIR: str = ''
-CPU_ACCOUNT: str = ''
-GPU_ACCOUNT: str = ''
-CPU_PARTITION: str = ''
-GPU_PARTITION: str = ''
-GPU_GRES: str = ''
-APPTAINER_MODULES: List[str] = []
-CONTAINERS_DIR: Optional[str] = None  # override; None -> <project_dir>/containers
-CONFIGS_DIR: Optional[str] = None     # override; None -> <project_dir>/herc-configs
+# Globus collection names the transfer jobs move data between. The cluster one
+# is a collection over a cluster's scratch filesystem, so it is per-profile; the
+# archive is shared. These defaults match the UK deployment.
+DEFAULT_CLUSTER_ENDPOINT = 'herc-cluster'
+DEFAULT_ARCHIVE_ENDPOINT = 'herc-archive'
 
 
-def set_active(name=None):
-    """Activate a cluster profile, (re)populating this module's constants.
+@dataclass(frozen=True)
+class ClusterProfile:
+    """One cluster's Slurm, module and filesystem settings, fully resolved.
 
-    Precedence: explicit ``name`` > ``$EL_CLUSTER`` > config ``active`` key.
-    The resolved name is written back to ``$EL_CLUSTER`` so that child Slurm
-    jobs launched with ``--export=ALL`` inherit the same cluster.
+    Frozen, and holding no ``Optional`` leftovers: `load_profile()` expands every
+    path and applies every default, so a consumer reads a field rather than
+    re-deriving what a missing key would have meant, and a profile handed to two
+    callers cannot be re-pointed at another cluster under either. Hence also the
+    tuple for ``apptainer_modules`` -- a frozen value whose field is a list is only
+    shallowly frozen.
     """
-    global CLUSTER, SCRATCH_DIR, PROJECT_DIR, CPU_ACCOUNT, GPU_ACCOUNT
-    global CPU_PARTITION, GPU_PARTITION, GPU_GRES, APPTAINER_MODULES
-    global CONTAINERS_DIR, CONFIGS_DIR
-    CLUSTER, profile = _resolve(name)
-    # The two per-cluster roots. May reference env vars ($PROJECT, $PSCRATCH);
-    # expanded into paths in common.py.
-    SCRATCH_DIR = profile['scratch_dir']
-    PROJECT_DIR = profile['project_dir']
-    CPU_ACCOUNT = profile['cpu_account']
-    GPU_ACCOUNT = profile['gpu_account']
-    CPU_PARTITION = profile['cpu_partition']
-    GPU_PARTITION = profile['gpu_partition']
-    GPU_GRES = profile['gpu_gres']
-    APPTAINER_MODULES = list(profile['apptainer_modules'])
-    # Optional overrides for the containers/configs dirs, which otherwise
-    # default to <project_dir>/{containers,herc-configs}. None -> use default.
-    CONTAINERS_DIR = profile.get('containers_dir')
-    CONFIGS_DIR = profile.get('configs_dir')
-    os.environ['EL_CLUSTER'] = CLUSTER
+    name: str                             # 'lcc', 'ecc'
+    scratch_dir: Path                     # env vars already expanded
+    project_dir: Path
+    cpu_account: str
+    gpu_account: str
+    cpu_partition: str
+    gpu_partition: str
+    gpu_gres: str
+    apptainer_modules: Tuple[str, ...]
+    containers_dir: Path                  # override, else <project_dir>/containers
+    configs_dir: Path                     # override, else <project_dir>/herc-configs
+    overlay_dir: Path                     # override, else the job's working dir
+    cluster_endpoint: str
+    archive_endpoint: str
 
 
-# Resolve once at import from $EL_CLUSTER / the config's `active` key. Drivers
-# may call set_active(args.cluster) afterwards to honor a --cluster flag.
-set_active()
+def _project_subdir(profile: dict, key: str, project_dir: Path,
+                    default_name: str) -> Path:
+    """A directory defaulting to ``<project_dir>/<default_name>``.
+
+    A profile may relocate it anywhere with `key` (absolute, or using env vars
+    such as $PROJECT). Resolved here, once, so no consumer carries the fallback.
+    """
+    override = profile.get(key)
+    return _expand(override) if override else project_dir / default_name
+
+
+def load_profile(name: Optional[str] = None) -> ClusterProfile:
+    """Load a cluster profile as a frozen, fully resolved value.
+
+    Precedence for the cluster: explicit ``name`` > ``$EL_CLUSTER`` > the
+    config's ``active`` key. Nothing is mutated -- in particular ``$EL_CLUSTER``
+    is *not* written, so resolving a profile to inspect or print it cannot
+    change what a later job runs on. Use `export_cluster()` to do that on
+    purpose.
+    """
+    cluster, profile = _resolve(name)
+    project_dir = _expand(profile['project_dir'])
+    return ClusterProfile(
+        name=cluster,
+        scratch_dir=_expand(profile['scratch_dir']),
+        project_dir=project_dir,
+        cpu_account=profile['cpu_account'],
+        gpu_account=profile['gpu_account'],
+        cpu_partition=profile['cpu_partition'],
+        gpu_partition=profile['gpu_partition'],
+        gpu_gres=profile['gpu_gres'],
+        apptainer_modules=tuple(profile['apptainer_modules']),
+        containers_dir=_project_subdir(profile, 'containers_dir', project_dir,
+                                       'containers'),
+        configs_dir=_project_subdir(profile, 'configs_dir', project_dir,
+                                    'herc-configs'),
+        # Where `<container-stem>.overlay` files live (see
+        # `common.resolve_overlay`). Unset keeps the historical default of the
+        # job's working directory -- `Path()` rather than a project subdir, so
+        # an existing deployment, which has no such key, behaves as before.
+        overlay_dir=(_expand(profile['overlay_dir'])
+                     if profile.get('overlay_dir') else Path()),
+        cluster_endpoint=profile.get('cluster_endpoint',
+                                     DEFAULT_CLUSTER_ENDPOINT),
+        archive_endpoint=profile.get('archive_endpoint',
+                                     DEFAULT_ARCHIVE_ENDPOINT),
+    )
+
+
+def export_cluster(profile: ClusterProfile) -> None:
+    """Pin `profile` as the cluster every job this process queues inherits.
+
+    Writes ``$EL_CLUSTER``, which ``sbatch --export=ALL`` forwards into each
+    stage job, where `load_profile()` reads it back. That round trip is the only
+    channel a submitter has to tell its jobs which cluster they are on, so it is
+    a named function rather than a side effect of resolving: dropping it would
+    silently run the jobs against the config's ``active`` cluster instead.
+    """
+    os.environ['EL_CLUSTER'] = profile.name

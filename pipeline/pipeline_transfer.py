@@ -7,16 +7,70 @@
 import argparse
 import json
 import logging
-import os
 import sys
 from datetime import datetime as dt, timezone as tz
 from pathlib import PurePosixPath
 
 import globus_sdk
 from educelab.globus import config, login
+from educelab.hpc.slurm import add_cwd_to_path
 
-sys.path.append(os.getcwd())
+# add cwd to path so the local cluster/common modules import under slurm
+add_cwd_to_path()
 from common import setup_logging
+
+
+def _is_exists_error(e: globus_sdk.TransferAPIError) -> bool:
+    """Whether a failed `operation_mkdir` failed because the directory is there.
+
+    Globus reports it in the error code (`ExternalError.MkdirFailed.Exists`) with
+    the message text as the fallback. Matches `educelab.globus.cp`, which has to
+    make the same call for the same reason.
+    """
+    return 'Exists' in (e.code or '') or 'exist' in (e.message or '').lower()
+
+
+def _mkdir(tc, endpoint_uuid, path, logger) -> None:
+    """Create one directory on `endpoint_uuid`, treating "already there" as done.
+
+    Raises TransferAPIError for anything else -- a missing ancestor, which the
+    caller retries around, or a real problem such as a permission error, which
+    must fail the job.
+    """
+    try:
+        tc.operation_mkdir(endpoint_uuid, path)
+        logger.debug(f'created destination directory: {path}')
+    except globus_sdk.TransferAPIError as e:
+        if not _is_exists_error(e):
+            raise
+        logger.debug(f'destination directory exists: {path}')
+
+
+def ensure_dst_dir(tc, endpoint_uuid, root, rel_dir, logger) -> None:
+    """Make `root / rel_dir` exist on the destination endpoint.
+
+    Globus creates the *leaf* of a recursive transfer itself but nothing above it,
+    and `operation_mkdir` is single-path with no `parents` flag while `TransferData`
+    has no create-parents option (globus_sdk 4.8.1), so the walk is ours.
+
+    Costs one API call in the steady state and one per level the first time a
+    P.Herc. is published. Two archive jobs racing on the shared object directory is
+    benign, since `_mkdir` treats "Exists" as success.
+    """
+    path = str(root / rel_dir)
+    try:
+        _mkdir(tc, endpoint_uuid, path, logger)
+        return
+    except globus_sdk.TransferAPIError as e:
+        # Most likely a missing ancestor -- the API does not distinguish that
+        # from anything else it refuses, so try the walk before giving up.
+        logger.debug(f'mkdir {path} failed ({e.code}); creating ancestors')
+
+    # Shallowest first, and only within the endpoint's own root: `parents` ends
+    # with '.', which is that root and is not ours to create.
+    for ancestor in reversed(list(rel_dir.parents)[:-1]):
+        _mkdir(tc, endpoint_uuid, str(root / ancestor), logger)
+    _mkdir(tc, endpoint_uuid, path, logger)
 
 
 def main():
@@ -55,16 +109,18 @@ def main():
         logger.exception('failed to login to database')
         sys.exit(1)
 
-    label = args.label
-    if args.label is None:
-        now = dt.now(tz=tz.utc)
-        now_str = now.strftime('%m/%d/%Y, %H:%M:%S')
-        label = f'Pipeline transfer ({now_str})'
+    now_str = dt.now(tz=tz.utc).strftime('%m/%d/%Y, %H:%M:%S')
+    label = args.label or f'Pipeline transfer ({now_str})'
     logger.info(f'building transfer task: {label}')
+    # sync_level 'mtime' (L2): skip an item whose destination copy is not older
+    # than the source. Reruns of a job that already transferred are then cheap,
+    # and a re-staged dataset still copies because the new files are newer.
     tx = globus_sdk.TransferData(source_endpoint=src['uuid'],
                                  destination_endpoint=dst['uuid'],
-                                 label=label, notify_on_succeeded=False)
+                                 label=label, notify_on_succeeded=False,
+                                 sync_level='mtime')
 
+    dst_dirs = []
     for d in args.path:
         src_path = str(src_root / d)
         dst_path = str(dst_root / d)
@@ -77,6 +133,26 @@ def main():
         logger.debug(f'{src_path} -> {dst_path} (recursive: {recursive})')
         tx.add_item(src_path, dst_path, recursive=recursive)
 
+        # The directory this item lands *in*. Globus creates the item itself.
+        # Deduplicated because a staging transfer's several items usually share
+        # one -- three processed datasets of the same object, for instance.
+        parent = PurePosixPath(d).parent
+        if parent != PurePosixPath('.') and parent not in dst_dirs:
+            dst_dirs.append(parent)
+
+    # Create them before submitting: a transfer into a directory that does not
+    # exist fails per-item, hours later, with an error about the item rather than
+    # the tree. Anything but a missing ancestor (a permission error, say) fails
+    # the job here with the API's own message -- the transfer could not have
+    # succeeded either.
+    for rel_dir in dst_dirs:
+        try:
+            ensure_dst_dir(tc, dst['uuid'], dst_root, rel_dir, logger)
+        except globus_sdk.TransferAPIError as e:
+            logger.error(f'failed to create destination directory '
+                         f'{dst_root / rel_dir}: {e.message}')
+            sys.exit(1)
+
     logger.info('starting transfer...')
     try:
         task = tc.submit_transfer(tx)
@@ -85,7 +161,9 @@ def main():
         sys.exit(1)
     task_id = task['task_id']
 
-    # wait for completion
+    # Wait for completion, checking for an error event every time task_wait
+    # returns. Transfers here typically run minutes, not hours, so poll on the
+    # SDK's default 10-second cadence to fail fast on an early error.
     while not tc.task_wait(task_id):
         task_events = \
             tc.task_event_list(task_id, query_params={'filter': 'is_error:1'})['DATA']

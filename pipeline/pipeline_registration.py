@@ -2,18 +2,14 @@
 #SBATCH --mail-type=END
 #SBATCH --job-name=pipeline-register
 #SBATCH --output=logs/pipeline-register_%A_out.txt
-#SBATCH --time=1:00:00
-
-from __future__ import print_function
+#SBATCH --time=2:00:00
 
 import argparse
 import logging
-import shutil
 import sys
 from datetime import datetime as dt, timezone as tz
 from pathlib import Path
 
-from educelab.hpc.apptainer import run as singularity_run
 from educelab.hpc.lmod import module
 from educelab.hpc.local import run
 from educelab.hpc.perf import timedelta_str
@@ -21,11 +17,22 @@ from educelab.hpc.slurm import add_cwd_to_path
 
 # add cwd to path so the local cluster/common modules import under slurm
 add_cwd_to_path()
-from cluster import APPTAINER_MODULES
-from common import (WORKING_DIR, PROCESSED_DIR_REG, CONTAINERS_DIR, OVERLAY_DIR,
+from cluster import load_profile
+from common import (Layout, PROCESSED_TYPE_REG,
                     SLURM_JOB_ID, SLURM_NODE_NAME, UBER_JOB_ID, setup_logging,
-                    find_n, resolve_container)
+                    require_n, resolve_container, resolve_overlay,
+                    run_container, step, publish as publish_dataset)
 import metadata as pipeline_meta
+
+# The cluster this job is running on, resolved from $EL_CLUSTER -- which the
+# submitter pinned with cluster.export_cluster() and `sbatch --export=ALL`
+# forwarded. Stage jobs deliberately take no --cluster: the environment is
+# authoritative about the cluster, the submitter is authoritative about paths
+# (it passes --processed-root), so the two cannot disagree. Resolved here as a
+# value rather than read from module constants, which used to snapshot whichever
+# profile was active when `common` was imported.
+_PROFILE = load_profile()
+_LAYOUT = Layout(_PROFILE)
 
 # Known focal length (in pixels) for the long-focal overhead spectral camera.
 # Supplying it sends pgs-calibrate down the P3P resection path with a fixed
@@ -63,9 +70,11 @@ def main():
                                 'when correcting a known data-entry error.')
 
     env_args = parser.add_argument_group('workflow')
-    env_args.add_argument('--working-root', type=Path, default=WORKING_DIR)
+    env_args.add_argument('--working-root', type=Path, default=_LAYOUT.working_dir)
+    # Passed explicitly by the submitter (see pipeline_recon.py's note): the flat
+    # default is the standalone-run fallback, not where the pipeline publishes.
     env_args.add_argument('--processed-root', type=Path,
-                          default=PROCESSED_DIR_REG)
+                          default=_LAYOUT.processed_dir(PROCESSED_TYPE_REG))
 
     cnt_args = parser.add_argument_group('containers')
     cnt_args.add_argument('--pgs-container', type=Path, default=None,
@@ -74,7 +83,7 @@ def main():
     cnt_args.add_argument('--rt-container', type=Path, default=None,
                           help='registration-toolkit container (default: newest '
                                'registration-toolkit*.sif in the containers dir)')
-    cnt_args.add_argument('--overlay-root', type=Path, default=OVERLAY_DIR)
+    cnt_args.add_argument('--overlay-root', type=Path, default=_PROFILE.overlay_dir)
     args = parser.parse_args()
 
     # set up logging
@@ -100,19 +109,12 @@ def main():
 
     # containers and overlays
     pgs_container = args.pgs_container or resolve_container(
-        'pgs-recon', CONTAINERS_DIR)
+        'pgs-recon', _PROFILE.containers_dir)
     rt_container = args.rt_container or resolve_container(
-        'registration-toolkit', CONTAINERS_DIR)
+        'registration-toolkit', _PROFILE.containers_dir)
 
-    pgs_overlay = args.overlay_root / Path(pgs_container).with_suffix(
-        '.overlay').name
-    if not pgs_overlay.exists():
-        pgs_overlay = None
-
-    rt_overlay = args.overlay_root / Path(rt_container).with_suffix(
-        '.overlay').name
-    if not rt_overlay.exists():
-        rt_overlay = None
+    pgs_overlay = resolve_overlay(pgs_container, args.overlay_root)
+    rt_overlay = resolve_overlay(rt_container, args.overlay_root)
 
     # report job info
     logger.info(f'job name: {job_name}'
@@ -122,52 +124,41 @@ def main():
     logger.info(f'working directory: {str(working_dir)}')
     logger.info(f'processed directory: {str(processed_dir)}')
     logger.info(f'node: {SLURM_NODE_NAME}, slurm job id: {SLURM_JOB_ID}')
-    logger.debug(
+    # INFO, not DEBUG: the image decides which binaries ran, and reasoning
+    # about a batch of runs means proving the image was constant across them.
+    # The .sif name carries the version, so this line is the difference
+    # between a comparison and a guess. Reading OpenMVS's own `Build date:`
+    # out of the tool output is the workaround, and it only exists for the
+    # stages whose tools print a banner.
+    logger.info(
         f'pgs-recon: {str(pgs_container)}'
         f'{f" ({str(pgs_overlay)})" if pgs_overlay is not None else ""}')
-    logger.debug(
+    logger.info(
         f'registration-toolkit: {str(rt_container)}'
         f'{f" ({str(rt_overlay)})" if rt_overlay is not None else ""}')
 
     # load apptainer
     logger.info('loading apptainer')
-    module('load', *APPTAINER_MODULES)
+    module('load', *_PROFILE.apptainer_modules)
 
     # get paths to common files. The recon deliverables: the centered mesh is
     # the retexture target; the reordered + IR940 meshes drive the alignment
     # diffs. The SfM scene + center transform come out of the recon archive.
-    centered_mesh, msg = find_n(pgs_dir, '*_centered.obj')
-    if centered_mesh is None:
-        logger.error(msg)
-        sys.exit(1)
-    reordered_mesh, msg = find_n(pgs_dir, '*_final.obj')
-    if reordered_mesh is None:
-        logger.error(msg)
-        sys.exit(1)
-    recon_ir940_mesh, msg = find_n(pgs_dir, '*_IR940.obj')
-    if recon_ir940_mesh is None:
-        logger.error(msg)
-        sys.exit(1)
+    centered_mesh = require_n(pgs_dir, '*_centered.obj', logger=logger)
+    reordered_mesh = require_n(pgs_dir, '*_final.obj', logger=logger)
+    recon_ir940_mesh = require_n(pgs_dir, '*_IR940.obj', logger=logger)
     recon_archive = pgs_dir / 'intermediate.tar.gz'
     if not recon_archive.exists():
         logger.error(f'recon intermediate archive not found: {recon_archive}')
         sys.exit(1)
-    rgb_file, msg = find_n(spec_dir, '*_PSC.tif')
-    if rgb_file is None:
-        logger.error(msg)
-        sys.exit(1)
-    ir_files, msg = find_n(spec_dir, '*1050IR*_FE*.tif', 4)
-    if ir_files is None:
-        logger.error(msg)
-        sys.exit(1)
-    ir_files = sorted(ir_files)
+    rgb_file = require_n(spec_dir, '*_PSC.tif', logger=logger)
+    ir_files = sorted(require_n(spec_dir, '*1050IR*_FE*.tif', 4, logger=logger))
 
     logger.info(f'centered mesh: {str(centered_mesh)}')
     logger.info(f'reordered mesh: {str(reordered_mesh)}')
     logger.info(f'recon IR940 mesh: {str(recon_ir940_mesh)}')
     logger.info(f'RGB image: {str(rgb_file)}')
-    msg = f'IR images:\n - ' + '\n - '.join([str(i) for i in ir_files])
-    logger.info(msg)
+    logger.info('IR images:\n - ' + '\n - '.join(str(i) for i in ir_files))
 
     # working paths
     recon_dir = working_dir / 'recon'
@@ -183,7 +174,7 @@ def main():
     working_dir.mkdir(exist_ok=True, parents=True)
 
     # Initialize dataset metadata: read both parents, verify sample
-    # consistency, write metadata.json.tmp.
+    # consistency, write the dataset record.
     logger.info('initializing dataset metadata')
     spec_parent_dir = Path(args.spec_dir)
     pgs_parent = pipeline_meta.build_parent_entry(
@@ -224,152 +215,154 @@ def main():
         slurm_node=SLURM_NODE_NAME,
         uber_job_id=UBER_JOB_ID,
     )
-    pipeline_meta.write_intermediate(working_dir, job_metadata)
+    pipeline_meta.write_metadata(working_dir, job_metadata)
 
-    # Pull the SfM scene + center transform out of the recon archive (the
-    # textured meshes come from the loose recon deliverables). Naming a
-    # directory member extracts it recursively; the transform is matched by
-    # wildcard since its job-name stem isn't known here.
-    logger.info('extracting SfM scene from recon archive')
-    step_start = dt.now(tz.utc)
-    recon_dir.mkdir(parents=True, exist_ok=True)
-    run(['tar', '-xzf', str(recon_archive), '-C', str(recon_dir),
-         'metadata.json', 'mvg'])
-    run(['tar', '-xzf', str(recon_archive), '-C', str(recon_dir),
-         '--wildcards', 'mvs/*center*.tfm.npy'])
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
+    # Pull the SfM scene + center transform out of the recon archive (the textured
+    # meshes come from the loose recon deliverables). Naming a directory member
+    # extracts it recursively; the transform is matched by wildcard since its
+    # job-name stem isn't known here.
+    #
+    # The manifest is matched by wildcard too rather than named: pgs-recon 2.0
+    # renamed it `pgs-recon.json` and an older archive carries `metadata.json`, so a
+    # root-anchored `*.json` takes whichever is there where naming both would make
+    # tar fail on the absent one. tar's wildcard flags are positional, which is why
+    # `mvg` stays a literal member name.
+    #
+    # The recon's own textured mesh comes out too: pgs-retexture requires its
+    # --recon-dir to be a complete pgs-recon run and demands that mesh first. Only
+    # the mesh file, not its .mtl and texture -- every retexture call here passes
+    # --mesh, so it must exist but is never loaded.
+    with step(logger, 'extracting SfM scene from recon archive'):
+        recon_dir.mkdir(parents=True, exist_ok=True)
+        run(['tar', '-xzf', str(recon_archive), '-C', str(recon_dir),
+             '--wildcards', '--no-wildcards-match-slash', '*.json',
+             '--no-wildcards', 'mvg'])
+        if pipeline_meta.find_recon_manifest(recon_dir) is None:
+            logger.error(f'no pgs-recon manifest in {recon_archive}; expected '
+                         f'one of '
+                         f'{", ".join(pipeline_meta.RECON_MANIFEST_NAMES)} at '
+                         f'its root.')
+            sys.exit(1)
+        recon_mesh_rel = pipeline_meta.recon_textured_mesh_rel(recon_dir)
+        if recon_mesh_rel is None:
+            logger.error(f'recon manifest in {recon_archive} records no '
+                         f'textured mesh; the reconstruction did not finish '
+                         f'its texture stage and cannot be registered against.')
+            sys.exit(1)
+        run(['tar', '-xzf', str(recon_archive), '-C', str(recon_dir),
+             '--wildcards', 'mvs/*center*.tfm.npy', recon_mesh_rel])
 
     sfm_scene = pipeline_meta.recon_sfm_scene(recon_dir)
     if sfm_scene is None:
-        logger.error('SfM scene not found from extracted recon metadata.json')
+        logger.error('SfM scene not found from the extracted recon manifest')
         sys.exit(1)
-    center_tfm, msg = find_n(recon_dir / 'mvs', '*center*.tfm.npy')
-    if center_tfm is None:
-        logger.error(msg)
-        sys.exit(1)
+    center_tfm = require_n(recon_dir / 'mvs', '*center*.tfm.npy', logger=logger)
 
     # Localize the spectral camera against the recon scene. --sfm-data pins the
-    # extracted scene (the archived metadata.json may carry stale absolute
-    # paths); --sfm-transform re-expresses the pose into the centered frame.
-    logger.info('calibrating spectral camera')
-    step_start = dt.now(tz.utc)
-    calib_dir.mkdir(parents=True, exist_ok=True)
-    singularity_run([
-        'pgs-calibrate',
-        '--image', str(rgb_file),
-        '--recon-dir', str(recon_dir),
-        '--sfm-data', str(sfm_scene),
-        '--sfm-transform', str(center_tfm),
-        '--save-camera-file', str(camera_file),
-        '--output', str(calib_dir),
-        '--name', f'{out_stem}_RGB',
-        '--focal-length', str(args.focal_length),
-    ], container=pgs_container, overlay=pgs_overlay)
-    # pgs-calibrate writes <output>/<name>_calibration.json.
-    calib_json = calib_dir / f'{out_stem}_RGB_calibration.json'
-    if not calib_json.exists():
-        logger.error(f'pgs-calibrate produced no calibration json at '
-                     f'{calib_json}')
-        sys.exit(1)
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
+    # extracted scene (the archived manifest may carry stale absolute paths);
+    # --sfm-transform re-expresses the pose into the centered frame.
+    with step(logger, 'calibrating spectral camera'):
+        calib_dir.mkdir(parents=True, exist_ok=True)
+        run_container([
+            'pgs-calibrate',
+            '--image', str(rgb_file),
+            '--recon-dir', str(recon_dir),
+            '--sfm-data', str(sfm_scene),
+            '--sfm-transform', str(center_tfm),
+            '--save-camera-file', str(camera_file),
+            '--output', str(calib_dir),
+            '--name', f'{out_stem}_RGB',
+            '--focal-length', str(args.focal_length),
+        ], container=pgs_container, overlay=pgs_overlay)
+        # pgs-calibrate writes <output>/<name>_calibration.json.
+        calib_json = calib_dir / f'{out_stem}_RGB_calibration.json'
+        if not calib_json.exists():
+            logger.error(f'pgs-calibrate produced no calibration json at '
+                         f'{calib_json}')
+            sys.exit(1)
 
     # Retexture the centered mesh from each spectral modality, reusing the one
     # RGB calibration for every band.
-    logger.info('retexturing spectral RGB')
-    step_start = dt.now(tz.utc)
-    singularity_run([
-        'pgs-retexture',
-        '--calibration', str(calib_json),
-        '-i', str(rgb_file),
-        '-r', str(recon_dir),
-        '--mesh', str(centered_mesh),
-        '-o', str(rgb_mesh),
-        '--empty-color', '0',
-    ], container=pgs_container, overlay=pgs_overlay)
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
-
-    logger.info('retexturing spectral IR1050 enhancements')
-    step_start = dt.now(tz.utc)
-    spectral_ir_meshes = []
-    canonical_ir_mesh = None
-    for f in ir_files:
-        fe_num = f.stem[f.stem.rfind('FE'):]
-        ir_mesh = working_dir / f'{out_stem}_IR1050_{fe_num}.obj'
-        logger.info(f'{str(ir_mesh.name)}')
-        singularity_run([
+    with step(logger, 'retexturing spectral RGB'):
+        run_container([
             'pgs-retexture',
             '--calibration', str(calib_json),
-            '-i', str(f),
+            '-i', str(rgb_file),
             '-r', str(recon_dir),
             '--mesh', str(centered_mesh),
-            '-o', str(ir_mesh),
+            '-o', str(rgb_mesh),
             '--empty-color', '0',
         ], container=pgs_container, overlay=pgs_overlay)
-        spectral_ir_meshes.append(ir_mesh)
-        if fe_num.startswith(IR_DIFF_ENHANCEMENT):
-            canonical_ir_mesh = ir_mesh
-    if canonical_ir_mesh is None:
-        canonical_ir_mesh = spectral_ir_meshes[0]
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
+
+    with step(logger, 'retexturing spectral IR1050 enhancements'):
+        spectral_ir_meshes = []
+        canonical_ir_mesh = None
+        for f in ir_files:
+            fe_num = f.stem[f.stem.rfind('FE'):]
+            ir_mesh = working_dir / f'{out_stem}_IR1050_{fe_num}.obj'
+            logger.info(str(ir_mesh.name))
+            run_container([
+                'pgs-retexture',
+                '--calibration', str(calib_json),
+                '-i', str(f),
+                '-r', str(recon_dir),
+                '--mesh', str(centered_mesh),
+                '-o', str(ir_mesh),
+                '--empty-color', '0',
+            ], container=pgs_container, overlay=pgs_overlay)
+            spectral_ir_meshes.append(ir_mesh)
+            if fe_num.startswith(IR_DIFF_ENHANCEMENT):
+                canonical_ir_mesh = ir_mesh
+        if canonical_ir_mesh is None:
+            canonical_ir_mesh = spectral_ir_meshes[0]
 
     # Alignment diffs: render the recon mesh from the localized spectral camera
     # and difference it against the matching spectral retexture.
-    logger.info('generating alignment diffs')
-    step_start = dt.now(tz.utc)
-    # RGB: reordered recon mesh vs spectral RGB retexture.
-    singularity_run([
-        'rt_reorder_texture',
-        '-i', str(reordered_mesh),
-        '-o', str(pgs_rgb_render),
-        '--projection', 'camera',
-        '--camera-file', str(camera_file),
-    ], container=rt_container, overlay=rt_overlay)
-    singularity_run([
-        'convert',
-        str(pgs_rgb_render), str(rgb_mesh.with_suffix('.tif')),
-        '-compose', 'difference', '-composite', '-auto-level',
-        str(rgb_diff),
-    ], container=rt_container, overlay=rt_overlay)
-    # IR: recon IR940 mesh vs the canonical IR1050 retexture.
-    singularity_run([
-        'rt_reorder_texture',
-        '-i', str(recon_ir940_mesh),
-        '-o', str(pgs_ir_render),
-        '--projection', 'camera',
-        '--camera-file', str(camera_file),
-    ], container=rt_container, overlay=rt_overlay)
-    singularity_run([
-        'convert',
-        str(pgs_ir_render), str(canonical_ir_mesh.with_suffix('.tif')),
-        '-compose', 'difference', '-composite', '-auto-level',
-        str(ir_diff),
-    ], container=rt_container, overlay=rt_overlay)
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
+    with step(logger, 'generating alignment diffs'):
+        # RGB: reordered recon mesh vs spectral RGB retexture.
+        run_container([
+            'rt_reorder_texture',
+            '-i', str(reordered_mesh),
+            '-o', str(pgs_rgb_render),
+            '--projection', 'camera',
+            '--camera-file', str(camera_file),
+        ], container=rt_container, overlay=rt_overlay)
+        run_container([
+            'convert',
+            str(pgs_rgb_render), str(rgb_mesh.with_suffix('.tif')),
+            '-compose', 'difference', '-composite', '-auto-level',
+            str(rgb_diff),
+        ], container=rt_container, overlay=rt_overlay)
+        # IR: recon IR940 mesh vs the canonical IR1050 retexture.
+        run_container([
+            'rt_reorder_texture',
+            '-i', str(recon_ir940_mesh),
+            '-o', str(pgs_ir_render),
+            '--projection', 'camera',
+            '--camera-file', str(camera_file),
+        ], container=rt_container, overlay=rt_overlay)
+        run_container([
+            'convert',
+            str(pgs_ir_render), str(canonical_ir_mesh.with_suffix('.tif')),
+            '-compose', 'difference', '-composite', '-auto-level',
+            str(ir_diff),
+        ], container=rt_container, overlay=rt_overlay)
 
     # Package intermediate files: the extracted scene, the calibration, the
     # camera file, and the from-camera renders. The textured meshes + diffs
     # ship loose.
-    logger.info('packaging intermediate files')
-    step_start = dt.now(tz.utc)
-    run(['tar',
-         '-czvf', str(working_dir / 'intermediate.tar.gz'),
-         '-C', str(working_dir),
-         'recon', 'calibrate',
-         camera_file.name,
-         pgs_rgb_render.name,
-         pgs_ir_render.name,
-         '--remove-files',
-         ])
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
+    with step(logger, 'packaging intermediate files'):
+        run(['tar',
+             '-czf', str(working_dir / 'intermediate.tar.gz'),
+             '-C', str(working_dir),
+             'recon', 'calibrate',
+             camera_file.name,
+             pgs_rgb_render.name,
+             pgs_ir_render.name,
+             '--remove-files',
+             ])
 
-    # Finalize dataset metadata: hash outputs, set complete=true, replace
-    # metadata.json.tmp with metadata.json.
+    # Finalize dataset metadata: hash outputs, set complete=true.
     logger.info('finalizing dataset metadata')
     outputs = {
         'spectral_rgb_mesh': pipeline_meta.file_entry(
@@ -385,23 +378,8 @@ def main():
     }
     pipeline_meta.finalize(working_dir, job_metadata, outputs)
 
-    # Copy to processed directory
-    logger.info('copying results to processed directory')
-    step_start = dt.now(tz.utc)
-    processed_dir.mkdir(exist_ok=True, parents=True)
-    run(['rsync',
-         '-a', '--remove-source-files',
-         str(working_dir) + '/', str(processed_dir) + '/'
-         ])
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
-
-    # Remove working directory
-    logger.info('removing working directory')
-    step_start = dt.now(tz.utc)
-    shutil.rmtree(working_dir)
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
+    # Copy to the processed directory, then drop the working directory
+    publish_dataset(working_dir, processed_dir, logger)
 
     # Report total processing time
     job_duration = timedelta_str(dt.now(tz.utc) - job_start)

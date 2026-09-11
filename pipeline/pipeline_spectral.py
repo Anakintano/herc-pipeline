@@ -4,8 +4,6 @@
 #SBATCH --output=logs/pipeline-spectral_%A_out.txt
 #SBATCH --time=1:00:00
 
-from __future__ import print_function
-
 import argparse
 import logging
 import shutil
@@ -13,19 +11,28 @@ import sys
 from datetime import datetime as dt, timezone as tz
 from pathlib import Path
 
-from educelab.hpc.apptainer import run as singularity_run
 from educelab.hpc.lmod import module
-from educelab.hpc.local import run
 from educelab.hpc.perf import timedelta_str
 from educelab.hpc.slurm import add_cwd_to_path
 
 # add cwd to path so the local cluster/common modules import under slurm
 add_cwd_to_path()
-from cluster import APPTAINER_MODULES
-from common import (WORKING_DIR, PROCESSED_DIR_SPEC, CONTAINERS_DIR,
-                    OVERLAY_DIR, SLURM_JOB_ID, SLURM_NODE_NAME, UBER_JOB_ID,
-                    setup_logging, resolve_container)
+from cluster import load_profile
+from common import (Layout, PROCESSED_TYPE_SPEC,
+                    SLURM_JOB_ID, SLURM_NODE_NAME, UBER_JOB_ID,
+                    setup_logging, resolve_container, resolve_overlay,
+                    run_container, step, publish as publish_dataset)
 import metadata as pipeline_meta
+
+# The cluster this job is running on, resolved from $EL_CLUSTER -- which the
+# submitter pinned with cluster.export_cluster() and `sbatch --export=ALL`
+# forwarded. Stage jobs deliberately take no --cluster: the environment is
+# authoritative about the cluster, the submitter is authoritative about paths
+# (it passes --processed-root), so the two cannot disagree. Resolved here as a
+# value rather than read from module constants, which used to snapshot whichever
+# profile was active when `common` was imported.
+_PROFILE = load_profile()
+_LAYOUT = Layout(_PROFILE)
 
 NORMALIZE_ARGS = ['-normalize']
 
@@ -60,6 +67,11 @@ ENHANCEMENT_PASSES = [
     },
 ]
 
+# The suffixes the passes above produce. Derived rather than restated so adding a
+# pass cannot produce a file that finalize() then leaves out of the record --
+# pipeline_webify.py already sizes its expectations off len(ENHANCEMENT_PASSES).
+ENHANCEMENT_SUFFIXES = tuple(p['suffix'] for p in ENHANCEMENT_PASSES)
+
 
 def main():
     # parse command line options
@@ -72,16 +84,18 @@ def main():
                                  'CRITICAL'], type=str.upper, default='INFO')
 
     env_args = parser.add_argument_group('workflow')
-    env_args.add_argument('--working-root', type=Path, default=WORKING_DIR)
+    env_args.add_argument('--working-root', type=Path, default=_LAYOUT.working_dir)
+    # Passed explicitly by both submitters (see pipeline_recon.py's note): the
+    # flat default is the standalone-run fallback, not where the pipeline
+    # publishes.
     env_args.add_argument('--processed-root', type=Path,
-                          default=PROCESSED_DIR_SPEC)
-    env_args.add_argument('--backend', default='singularity', choices=['local', 'singularity'])
+                          default=_LAYOUT.processed_dir(PROCESSED_TYPE_SPEC))
 
     cnt_args = parser.add_argument_group('containers')
     cnt_args.add_argument('--spec-an-container', type=Path, default=None,
                           help='spectral-analysis container (default: newest '
                                'spectral-analysis*.sif in the containers dir)')
-    cnt_args.add_argument('--overlay-root', type=Path, default=OVERLAY_DIR)
+    cnt_args.add_argument('--overlay-root', type=Path, default=_PROFILE.overlay_dir)
     args = parser.parse_args()
 
     # set up logging
@@ -100,27 +114,10 @@ def main():
     processed_dir = args.processed_root / job_name
 
     # containers and overlays
-    spec_container = args.spec_an_container
-    spec_overlay = None
+    spec_container = args.spec_an_container or resolve_container(
+        'spectral-analysis', _PROFILE.containers_dir)
 
-    # Set up local running
-    use_singularity = args.backend == 'singularity'
-    if args.backend == 'singularity':
-        run_cmd = singularity_run
-        if spec_container is None:
-            spec_container = resolve_container('spectral-analysis',
-                                               CONTAINERS_DIR)
-        spec_overlay = args.overlay_root / Path(spec_container).with_suffix(
-            '.overlay').name
-        if not spec_overlay.exists():
-            spec_overlay = None
-    elif args.backend == 'local':
-        run_cmd = run
-        spec_container = 'local'
-        spec_overlay = None
-    else:
-        logger.error(f'Unknown backend: {args.backend}')
-        sys.exit(1)
+    spec_overlay = resolve_overlay(spec_container, args.overlay_root)
 
     # report job info
     logger.info(f'job name: {job_name}'
@@ -152,7 +149,7 @@ def main():
         for p in ENHANCEMENT_PASSES
     ]
     processing_params = {
-        'backend': args.backend,
+        'backend': 'singularity',
         'normalize_args': list(NORMALIZE_ARGS),
         'enhancement_passes': enhancement_passes_meta,
     }
@@ -171,72 +168,73 @@ def main():
         slurm_node=SLURM_NODE_NAME,
         uber_job_id=UBER_JOB_ID,
     )
-    pipeline_meta.write_intermediate(working_dir, job_metadata)
+    pipeline_meta.write_metadata(working_dir, job_metadata)
 
     # load apptainer
-    if use_singularity:
-        logger.info('loading apptainer')
-        module('load', *APPTAINER_MODULES)
+    logger.info('loading apptainer')
+    module('load', *_PROFILE.apptainer_modules)
 
     # generate normalized images (N)
-    logger.info('generating normalized images (N)')
-    step_start = dt.now(tz.utc)
-    run_cmd([
-        'spec-enhance',
-        '-i', str(dataset_dir / 'Flattened'),
-        '-o', str(working_dir / 'Processed'),
-        '--progress',
-        '--suffix', 'N',
-        '--', *NORMALIZE_ARGS,
-    ], container=spec_container, overlay=spec_overlay)
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
-
-    # contrast enhancement passes (E1..E4)
-    flattened_dir = dataset_dir / 'Flattened'
-    for pass_def in ENHANCEMENT_PASSES:
-        ir_files = []
-        for g in pass_def['input_globs']:
-            ir_files.extend(str(f) for f in flattened_dir.glob(g))
-        logger.info(f"generating enhance images ({pass_def['suffix']})")
-        step_start = dt.now(tz.utc)
-        run_cmd([
+    with step(logger, 'generating normalized images (N)'):
+        run_container([
             'spec-enhance',
-            '-i', *ir_files,
+            '-i', str(dataset_dir / 'Flattened'),
             '-o', str(working_dir / 'Processed'),
             '--progress',
-            '--suffix', pass_def['suffix'],
-            '--', *pass_def['args'],
+            '--suffix', 'N',
+            '--', *NORMALIZE_ARGS,
         ], container=spec_container, overlay=spec_overlay)
-        step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-        logger.info(f'complete ({step_duration})')
+
+    # contrast enhancement passes (E1..E4). Input lists are cached on the glob
+    # tuple: every pass shares IR_INPUT_GLOBS today, so Flattened/ is scanned
+    # once instead of once per pass, and a pass that ever takes different inputs
+    # still gets its own scan.
+    flattened_dir = dataset_dir / 'Flattened'
+    input_cache = {}
+
+    def pass_inputs(globs):
+        key = tuple(globs)
+        if key not in input_cache:
+            input_cache[key] = [str(f) for g in key
+                                for f in flattened_dir.glob(g)]
+        return input_cache[key]
+
+    for pass_def in ENHANCEMENT_PASSES:
+        with step(logger,
+                  f"generating enhance images ({pass_def['suffix']})"):
+            run_container([
+                'spec-enhance',
+                '-i', *pass_inputs(pass_def['input_globs']),
+                '-o', str(working_dir / 'Processed'),
+                '--progress',
+                '--suffix', pass_def['suffix'],
+                '--', *pass_def['args'],
+            ], container=spec_container, overlay=spec_overlay)
 
     # copying RGB image
-    logger.info('copying RGB image')
-    step_start = dt.now(tz.utc)
-    rgb_image = list((dataset_dir / 'Processed/').glob('*_PSC.tif'))
-    if len(rgb_image) == 0:
-        logger.error('could not find RGB image in dataset directory')
-        sys.exit(1)
-    if len(rgb_image) > 1:
-        logger.error(f'found more than one RGB image in dataset directory: '
-                     f'{", ".join([r.name for r in rgb_image])}')
-    rgb_image = rgb_image[0]
-    shutil.copy2(rgb_image, working_dir / 'Processed')
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
+    with step(logger, 'copying RGB image'):
+        rgb_image = list((dataset_dir / 'Processed/').glob('*_PSC.tif'))
+        if len(rgb_image) == 0:
+            logger.error('could not find RGB image in dataset directory')
+            sys.exit(1)
+        if len(rgb_image) > 1:
+            logger.error(f'found more than one RGB image in dataset directory: '
+                         f'{", ".join([r.name for r in rgb_image])}')
+        shutil.copy2(rgb_image[0], working_dir / 'Processed')
 
-    # Finalize dataset metadata: hash outputs, set complete=true, replace
-    # metadata.json.tmp with metadata.json.
+    # Finalize dataset metadata: hash outputs, set complete=true.
     logger.info('finalizing dataset metadata')
+    # One scan of Processed/, partitioned by suffix: the '*.tif' glob already
+    # returns a superset of the colour and normalized matches.
     processed_subdir = working_dir / 'Processed'
-    color_image_files = sorted(processed_subdir.glob('*_PSC.tif'))
-    normalized_files = sorted(processed_subdir.glob('*_N.tif'))
-    enhanced_files = sorted(
-        f for f in processed_subdir.glob('*.tif')
-        if any(f.name.endswith(f'_{s}.tif')
-               for s in ('E1', 'E2', 'E3', 'E4'))
-    )
+    processed_tifs = sorted(processed_subdir.glob('*.tif'))
+    color_image_files = [f for f in processed_tifs
+                         if f.name.endswith('_PSC.tif')]
+    normalized_files = [f for f in processed_tifs
+                        if f.name.endswith('_N.tif')]
+    enhanced_files = [f for f in processed_tifs
+                      if any(f.name.endswith(f'_{s}.tif')
+                             for s in ENHANCEMENT_SUFFIXES)]
     outputs = {
         'color_image': pipeline_meta.file_entry(
             color_image_files[0], working_dir) if color_image_files else None,
@@ -247,23 +245,8 @@ def main():
     }
     pipeline_meta.finalize(working_dir, job_metadata, outputs)
 
-    # Copy to processed directory
-    logger.info('copying results to processed directory')
-    step_start = dt.now(tz.utc)
-    processed_dir.mkdir(exist_ok=True, parents=True)
-    run(['rsync',
-         '-a', '--remove-source-files',
-         str(working_dir) + '/', str(processed_dir) + '/'
-         ])
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
-
-    # Remove working directory
-    logger.info('removing working directory')
-    step_start = dt.now(tz.utc)
-    shutil.rmtree(working_dir)
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
+    # Copy to the processed directory, then drop the working directory
+    publish_dataset(working_dir, processed_dir, logger)
 
     # Report total processing time
     job_duration = timedelta_str(dt.now(tz.utc) - job_start)

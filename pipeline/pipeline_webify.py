@@ -4,18 +4,14 @@
 #SBATCH --output=logs/pipeline-webify_%A_out.txt
 #SBATCH --time=1:00:00
 
-from __future__ import print_function
-
 import argparse
 import logging
 import re
-import shutil
 import sys
 from datetime import datetime as dt, timezone as tz
 from pathlib import Path
 import json
 
-from educelab.hpc.apptainer import run as singularity_run
 from educelab.hpc.lmod import module
 from educelab.hpc.local import run
 from educelab.hpc.perf import timedelta_str
@@ -23,12 +19,23 @@ from educelab.hpc.slurm import add_cwd_to_path
 
 # add cwd to path so the local cluster/common modules import under slurm
 add_cwd_to_path()
-from cluster import APPTAINER_MODULES
-from common import (WORKING_DIR, PROCESSED_DIR_WEB, CONTAINERS_DIR, OVERLAY_DIR,
+from cluster import load_profile
+from common import (Layout, PROCESSED_TYPE_WEB,
                     SLURM_JOB_ID, SLURM_NODE_NAME, UBER_JOB_ID, setup_logging,
-                    find_n, resolve_container)
+                    require_n, resolve_container, resolve_overlay,
+                    run_container, step, publish as publish_dataset)
 from pipeline_spectral import ENHANCEMENT_PASSES
 import metadata as pipeline_meta
+
+# The cluster this job is running on, resolved from $EL_CLUSTER -- which the
+# submitter pinned with cluster.export_cluster() and `sbatch --export=ALL`
+# forwarded. Stage jobs deliberately take no --cluster: the environment is
+# authoritative about the cluster, the submitter is authoritative about paths
+# (it passes --processed-root), so the two cannot disagree. Resolved here as a
+# value rather than read from module constants, which used to snapshot whichever
+# profile was active when `common` was imported.
+_PROFILE = load_profile()
+_LAYOUT = Layout(_PROFILE)
 
 # Hardcoded image-derivative parameters. Recorded in the dataset metadata as
 # part of parameters.processing for forensic transparency.
@@ -109,15 +116,17 @@ def main():
                                  'CRITICAL'], type=str.upper, default='INFO')
 
     env_args = parser.add_argument_group('workflow')
-    env_args.add_argument('--working-root', type=Path, default=WORKING_DIR)
+    env_args.add_argument('--working-root', type=Path, default=_LAYOUT.working_dir)
+    # Passed explicitly by the submitter (see pipeline_recon.py's note): the flat
+    # default is the standalone-run fallback, not where the pipeline publishes.
     env_args.add_argument('--processed-root', type=Path,
-                          default=PROCESSED_DIR_WEB)
+                          default=_LAYOUT.processed_dir(PROCESSED_TYPE_WEB))
 
     cnt_args = parser.add_argument_group('containers')
     cnt_args.add_argument('--prep-container', type=Path, default=None,
                           help='preppy container (default: newest preppy*.sif '
                                'in the containers dir)')
-    cnt_args.add_argument('--overlay-root', type=Path, default=OVERLAY_DIR)
+    cnt_args.add_argument('--overlay-root', type=Path, default=_PROFILE.overlay_dir)
     args = parser.parse_args()
 
     # set up logging
@@ -141,12 +150,9 @@ def main():
 
     # containers and overlays
     prep_container = args.prep_container or resolve_container(
-        'preppy', CONTAINERS_DIR)
+        'preppy', _PROFILE.containers_dir)
 
-    prep_overlay = args.overlay_root / Path(prep_container).with_suffix(
-        '.overlay').name
-    if not prep_overlay.exists():
-        prep_overlay = None
+    prep_overlay = resolve_overlay(prep_container, args.overlay_root)
 
     # report job info
     logger.info(f'job name: {job_name}'
@@ -163,14 +169,14 @@ def main():
 
     # load apptainer
     logger.info('loading apptainer')
-    module('load', *APPTAINER_MODULES)
+    module('load', *_PROFILE.apptainer_modules)
 
     # set up working directories
     for d in working_dir, voyager_dir, jpg_dir:
         d.mkdir(exist_ok=True, parents=True)
 
     # Initialize dataset metadata: read both parents, verify sample
-    # consistency, write metadata.json.tmp.
+    # consistency, write the dataset record.
     logger.info('initializing dataset metadata')
     spec_parent_dir = Path(args.spec_dir)
     spec_parent = pipeline_meta.build_parent_entry(
@@ -217,131 +223,102 @@ def main():
         slurm_node=SLURM_NODE_NAME,
         uber_job_id=UBER_JOB_ID,
     )
-    pipeline_meta.write_intermediate(working_dir, job_metadata)
+    pipeline_meta.write_metadata(working_dir, job_metadata)
 
     # get list of mesh files from processed directory
-    rgb_mesh, msg = find_n(reg_dir, '*RGB.obj')
-    if rgb_mesh is None:
-        logger.error(msg)
-        sys.exit(1)
+    rgb_mesh = require_n(reg_dir, '*RGB.obj', logger=logger)
     # Every IR1050 enhancement-pass mesh (FE1..FEn, one per
     # pipeline_spectral.ENHANCEMENT_PASSES entry); each becomes its own variant.
-    ir_meshes, msg = find_n(reg_dir, '*IR1050_FE*.obj',
-                            cnt=len(ENHANCEMENT_PASSES))
-    if ir_meshes is None:
-        logger.error(msg)
-        sys.exit(1)
-    ir_meshes = sorted(ir_meshes)
+    ir_meshes = sorted(require_n(reg_dir, '*IR1050_FE*.obj',
+                                 cnt=len(ENHANCEMENT_PASSES), logger=logger))
     # The PGS-native 940 nm mesh (photometric-stereo geometry retextured from the
     # 940 nm band by the recon/PGS stage) — surfaced as its own variant.
-    ir940_mesh, msg = find_n(pgs_dir, '*_IR940.obj')
-    if ir940_mesh is None:
-        logger.error(msg)
-        sys.exit(1)
-    rgb_img, msg = find_n(spec_dir, '*_PSC.tif')
-    if rgb_img is None:
-        logger.error(msg)
-        sys.exit(1)
+    ir940_mesh = require_n(pgs_dir, '*_IR940.obj', logger=logger)
+    rgb_img = require_n(spec_dir, '*_PSC.tif', logger=logger)
     # 2D image ladder: only the 1050 nm IR band (the meshed wavelength) across
     # its enhancement passes (FE1..FEn). The 940 nm band is surfaced on the web
     # as a 3D mesh variant (above) but is not given a flat-image ladder here.
-    ir_imgs, msg = find_n(spec_dir, '*M1050IR*_FE*.tif',
-                          cnt=len(ENHANCEMENT_PASSES))
-    if ir_imgs is None:
-        logger.error(msg)
-        sys.exit(1)
+    ir_imgs = require_n(spec_dir, '*M1050IR*_FE*.tif',
+                        cnt=len(ENHANCEMENT_PASSES), logger=logger)
 
     # generate multiscale images
-    logger.info(f'generating web versions of image files')
-    step_start = dt.now(tz.utc)
-    formats = _build_format_args(jpg_dir)
-    logger.info(f' - {rgb_img.name}')
-    singularity_run([
-        'convert', str(rgb_img), '-quiet', '-colorspace', 'sRGB', *formats
-    ], container=prep_container, overlay=prep_overlay)
-    for ir_img in ir_imgs:
-        logger.info(f' - {ir_img.name}')
-        singularity_run([
-            'convert', str(ir_img), '-quiet', *formats
+    with step(logger, 'generating web versions of image files'):
+        formats = _build_format_args(jpg_dir)
+        logger.info(f' - {rgb_img.name}')
+        run_container([
+            'convert', str(rgb_img), '-quiet', '-colorspace', 'sRGB', *formats
         ], container=prep_container, overlay=prep_overlay)
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
+        for ir_img in ir_imgs:
+            logger.info(f' - {ir_img.name}')
+            run_container([
+                'convert', str(ir_img), '-quiet', *formats
+            ], container=prep_container, overlay=prep_overlay)
 
     # write preppy batch file
-    logger.info('writing prep batch file')
-    step_start = dt.now(tz.utc)
-    # preppy consumes a flat array of objects, each with a flat variants[] (one
-    # self-contained glb per variant, one manifest per object). RGB and the IR
-    # meshes are variants of a single object so the viewer toggles between them
-    # with the camera fixed. RGB is the default variant.
-    object_id = re.sub(r'[^A-Za-z0-9]', '',
-                       f'{args.group_title}{args.item_title}')
-    variants = [
-        {
-            'suffix': 'rgb',
-            'label': 'Spectral RGB',
-            'obj': str(rgb_mesh),
-            'default': True,
-            'nodataFill': RGB_NODATA_FILL,
-        },
-    ]
-    for mesh in ir_meshes:
-        match = re.search(r'FE\d+', mesh.stem)
-        fe = match.group(0) if match else mesh.stem
+    with step(logger, 'writing prep batch file'):
+        # preppy consumes a flat array of objects, each with a flat variants[]
+        # (one self-contained glb per variant, one manifest per object). RGB and
+        # the IR meshes are variants of a single object so the viewer toggles
+        # between them with the camera fixed. RGB is the default variant.
+        object_id = re.sub(r'[^A-Za-z0-9]', '',
+                           f'{args.group_title}{args.item_title}')
+        variants = [
+            {
+                'suffix': 'rgb',
+                'label': 'Spectral RGB',
+                'obj': str(rgb_mesh),
+                'default': True,
+                'nodataFill': RGB_NODATA_FILL,
+            },
+        ]
+        for mesh in ir_meshes:
+            match = re.search(r'FE\d+', mesh.stem)
+            fe = match.group(0) if match else mesh.stem
+            variants.append({
+                'suffix': f'ir1050_{fe.lower()}',
+                'label': f'IR 1050 ({fe})',
+                'obj': str(mesh),
+            })
         variants.append({
-            'suffix': f'ir1050_{fe.lower()}',
-            'label': f'IR 1050 ({fe})',
-            'obj': str(mesh),
+            'suffix': 'pgs_ir940',
+            'label': 'PGS IR 940',
+            'obj': str(ir940_mesh),
         })
-    variants.append({
-        'suffix': 'pgs_ir940',
-        'label': 'PGS IR 940',
-        'obj': str(ir940_mesh),
-    })
-    prep_meta = [
-        {
-            'id': object_id,
-            'prefix': object_id,
-            'title': f'{args.group_title}, {args.item_title}',
-            'inventory': args.group_title,
-            'credit': CREDIT,
-            'units': MESH_UNITS,
-            'variants': variants,
-        }
-    ]
-    prep_meta_file = voyager_dir / 'preppy.json'
-    with prep_meta_file.open('w') as f:
-        json.dump(prep_meta, f)
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
+        prep_meta = [
+            {
+                'id': object_id,
+                'prefix': object_id,
+                'title': f'{args.group_title}, {args.item_title}',
+                'inventory': args.group_title,
+                'credit': CREDIT,
+                'units': MESH_UNITS,
+                'variants': variants,
+            }
+        ]
+        prep_meta_file = voyager_dir / 'preppy.json'
+        with prep_meta_file.open('w') as f:
+            json.dump(prep_meta, f)
 
     # generate web versions
-    logger.info(f'generating web versions of mesh files')
-    step_start = dt.now(tz.utc)
-    singularity_run([
-        'preppy',
-        '-i', str(prep_meta_file),
-        '-o', str(voyager_dir),
-        *PREPPY_ARGS,
-    ], container=prep_container, overlay=prep_overlay)
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
+    with step(logger, 'generating web versions of mesh files'):
+        run_container([
+            'preppy',
+            '-i', str(prep_meta_file),
+            '-o', str(voyager_dir),
+            *PREPPY_ARGS,
+        ], container=prep_container, overlay=prep_overlay)
 
     # package intermediate files
-    logger.info('packaging intermediate files')
-    step_start = dt.now(tz.utc)
-    run(['tar',
-         '-czvf', str(working_dir / 'intermediate.tar.gz'),
-         '-C', str(working_dir),
-         'voyager/tmp',
-         'voyager/preppy.json',
-         '--remove-files',
-         ])
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
+    with step(logger, 'packaging intermediate files'):
+        run(['tar',
+             '-czf', str(working_dir / 'intermediate.tar.gz'),
+             '-C', str(working_dir),
+             'voyager/tmp',
+             'voyager/preppy.json',
+             '--remove-files',
+             ])
 
-    # Finalize dataset metadata: hash outputs, set complete=true, replace
-    # metadata.json.tmp with metadata.json.
+    # Finalize dataset metadata: hash outputs, set complete=true.
     logger.info('finalizing dataset metadata')
     jpg_files = sorted(jpg_dir.glob('*.jpg'))
     outputs = {
@@ -353,23 +330,8 @@ def main():
     }
     pipeline_meta.finalize(working_dir, job_metadata, outputs)
 
-    # copy to processed directory
-    logger.info('copying results to processed directory')
-    step_start = dt.now(tz.utc)
-    processed_dir.mkdir(exist_ok=True, parents=True)
-    run(['rsync',
-         '-a', '--remove-source-files',
-         str(working_dir) + '/', str(processed_dir) + '/'
-         ])
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
-
-    # Remove working directory
-    logger.info('removing working directory')
-    step_start = dt.now(tz.utc)
-    shutil.rmtree(working_dir)
-    step_duration = timedelta_str(dt.now(tz.utc) - step_start)
-    logger.info(f'complete ({step_duration})')
+    # Copy to the processed directory, then drop the working directory
+    publish_dataset(working_dir, processed_dir, logger)
 
     # Report total processing time
     job_duration = timedelta_str(dt.now(tz.utc) - job_start)

@@ -1,31 +1,27 @@
 """Data-access backend for the pipeline submit scripts.
 
 Hides the difference between talking to hercdb directly (Neo4j via
-``GraphDBConnection``) and talking to it over the REST API (``HercClient``), so
-the selection/orchestration code stays backend-agnostic. Both implementations
-expose the same small surface:
+``GraphDBConnection``) and over the REST API (``HercClient``), so the
+selection/orchestration code stays backend-agnostic. ``check``,
+``get_subdivisions``, ``get_all_datasets_for_pherc``,
+``get_datasets_for_educelabid`` and ``resolve`` back sample selection;
+``initialize_pipeline``, ``initialize_process`` and ``update_process_status``
+record submitted pipelines and their progress.
 
-    check()                                   -> bool      connectivity / auth ok?
-    get_subdivisions(pherc)                   -> dict|None {pherc, cornici, pezzi}
-    get_datasets_for_educelabid(uuid, ds_type,
-                                newest_completed=False) -> list[dict]
-    resolve(name)                             -> list[dict] ranked [{displayName, score}]
-    initialize_pipeline(pipeline_id, artifact_uuid, datetime)        -> dict|None
-    initialize_process(pipeline_id, proc_type, input_dataset_paths,
-                       output_dataset_path, slurm_id, start_datetime) -> dict|None
-    update_process_status(pipeline_id, proc_type, status, end_datetime) -> dict|None
-    delete_pipeline(pipeline_id)              -> dict|None
+Two constraints before extending it:
 
-The read methods (check / get_subdivisions / get_datasets_for_educelabid /
-resolve) back sample selection; the write methods record submitted pipelines and
-update process status as stages finish.
+* ``ds_type`` may only ever be ``"PGSRaw"`` or ``"SpectralRaw"``, by accident.
+  The direct backend resolves ``DatasetType(ds_type)`` **by value** while the
+  REST server resolves ``DatasetType[dataset_type]`` **by name**, and the third
+  member spells those differently (``FlatbedScan`` vs ``FlatbedScanDataset``).
+  ``get_all_datasets_for_pherc`` therefore exposes no type filter at all --
+  callers filter on the returned record's ``type`` field.
+* No read method takes hercdb's ``newest_completed`` flag: its server-side
+  filter would hide exactly the incomplete records ``list_datasets.py`` is asked
+  to explain.
 
-``ds_type`` is the string ``"PGSRaw"`` or ``"SpectralRaw"`` on both backends; the
-direct backend maps it to hercdb's ``DatasetType`` enum internally.
-
-Selected at runtime with ``--backend {direct,client}`` (default ``client``, which
-decouples the login node from Neo4j; ``direct`` is the no-server fallback that
-talks straight to the database).
+Selected with ``--backend {direct,client}``; ``client`` is the default so the
+login node needs no Neo4j credentials.
 """
 import logging
 import os
@@ -80,6 +76,28 @@ def _cfg_val(env_key, default=None):
     return _load_client_env_file().get(env_key, default)
 
 
+def export_client_env(args) -> None:
+    """Mirror the resolved (non-secret) client config into the environment.
+
+    The per-stage Slurm jobs inherit it via `sbatch --export=ALL` and so know which
+    host to report status to, whether the config came from ~/.hercdb_client.env or
+    from --host/--port/--scheme.
+
+    HERCDB_TOKEN is deliberately NOT mirrored: --export=ALL forwards the *entire*
+    environment to every stage job, so the bearer token would be exposed via
+    `scontrol show job`. Compute-node jobs read it directly from
+    ~/.hercdb_client.env instead.
+
+    Lives here beside `_cfg_val` so which variables are safe to forward is decided
+    once by the module that also decides which are read.
+    """
+    if args.backend != 'client':
+        return
+    os.environ['HERCDB_HOST'] = args.host
+    os.environ['HERCDB_PORT'] = str(args.port)
+    os.environ['HERCDB_SCHEME'] = args.scheme
+
+
 class DirectBackend:
     """Talks straight to Neo4j via hercdb.GraphDBConnection (no server required)."""
 
@@ -93,11 +111,14 @@ class DirectBackend:
     def get_subdivisions(self, pherc):
         return self._db.list_cornici_and_pezzi_for_pherc(pherc)
 
-    def get_datasets_for_educelabid(self, uuid, ds_type, newest_completed=False):
+    def get_all_datasets_for_pherc(self, pherc):
+        return self._db.find_all_datasets_for_pherc(pherc)
+
+    def get_datasets_for_educelabid(self, uuid, ds_type):
         from educelab.hercdb.db import DatasetType
         dt = DatasetType(ds_type) if ds_type else None
         return self._db.find_datasets_for_educelabid_with_predecessors(
-            uuid, ds_type=dt, newest_completed=newest_completed)
+            uuid, ds_type=dt)
 
     def resolve(self, name, limit=10):
         raw = self._db.fuzzy_find_node(name, label="PHerc", limit=limit)
@@ -116,8 +137,6 @@ class DirectBackend:
         return self._db.update_process_status(
             pipeline_id, proc_type, status, end_datetime)
 
-    def delete_pipeline(self, pipeline_id):
-        return self._db.delete_pipeline(pipeline_id)
 
 
 def _not_found_as_none(fn, *args, not_found_codes=(404,), **kwargs):
@@ -150,9 +169,17 @@ class ClientBackend:
         # PHerc not found -> None
         return _not_found_as_none(self._client.get_subdivisions, pherc)
 
-    def get_datasets_for_educelabid(self, uuid, ds_type, newest_completed=False):
-        return self._client.get_datasets_for_educelabid(
-            uuid, dataset_type=ds_type, newest_completed=newest_completed)
+    def get_all_datasets_for_pherc(self, pherc):
+        # The REST resource wraps the artifact list in {pherc, artifacts} (and
+        # HercClient already turns its 404-on-empty into an empty wrapper);
+        # the direct backend returns the bare list. Unwrap so both backends
+        # hand back the same thing.
+        res = self._client.get_all_datasets_for_pherc(pherc)
+        return (res or {}).get('artifacts', [])
+
+    def get_datasets_for_educelabid(self, uuid, ds_type):
+        return self._client.get_datasets_for_educelabid(uuid,
+                                                       dataset_type=ds_type)
 
     def resolve(self, name, limit=10):
         raw = self._client.resolve(name, label="PHerc", limit=limit)
@@ -177,8 +204,6 @@ class ClientBackend:
             self._client.update_process_status, pipeline_id, proc_type, status,
             end_datetime, not_found_codes=(404, 400))
 
-    def delete_pipeline(self, pipeline_id):
-        return _not_found_as_none(self._client.delete_pipeline, pipeline_id)
 
 
 def add_backend_args(parser):

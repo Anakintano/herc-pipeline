@@ -6,9 +6,12 @@
 # (or $XDG_CONFIG_HOME/educelab-hpc/clusters.toml). The user file is merged on
 # top of this one, per cluster, so you only need to specify the keys you change.
 #
-# Select the active cluster with the EL_CLUSTER environment variable, e.g.
-#   export EL_CLUSTER=ecc
-# If EL_CLUSTER is unset, the `active` key below is used.
+# Select the cluster, highest precedence first, with:
+#   1. the submitters' --cluster flag, e.g. `--cluster ecc` (a one-off override;
+#      it decides the paths as well as the Slurm settings, and the stage jobs it
+#      queues inherit the same cluster)
+#   2. the EL_CLUSTER environment variable, e.g. `export EL_CLUSTER=ecc`
+#   3. the `active` key below
 #
 # Paths: `scratch_dir` and `project_dir` are the two per-cluster roots and may
 # use environment variables ($PROJECT, $PSCRATCH, ...). The pipeline derives:
@@ -17,7 +20,14 @@
 #   <project_dir>/containers              -> apptainer .sif images
 #   <project_dir>/herc-configs            -> pipeline config files
 # The last two can be relocated independently with the optional `containers_dir`
-# and `configs_dir` keys (absolute, or env-var-expanded).
+# and `configs_dir` keys (absolute, or env-var-expanded). The optional
+# `overlay_dir` key says where `<container-stem>.overlay` files live; unset means
+# the job's working directory.
+#
+# Globus collections: `cluster_endpoint` is the collection over this cluster's
+# scratch filesystem, so a new cluster generally means a new value; the shared
+# `archive_endpoint` defaults to "herc-archive". Both are optional and fall back
+# to the defaults in cluster.py.
 
 active = "lcc"
 

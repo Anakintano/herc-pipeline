@@ -1,16 +1,13 @@
 """Runtime educelab-hercdb version guard.
 
-The pipeline scripts depend on the hercdb API introduced in 0.2.1 (the
-consolidated ``/artifacts`` resource plus the ``parent`` field on subdivisions).
-``requirements_pipeline.txt`` pins a compatible version from PyPI, but nothing
-guarantees the interpreter actually running these scripts matches that pin — a
-venv predating the last bump, a system/user site-packages copy shadowing it, or a
-compute node on a different environment all drift silently. This module checks
-the *installed* version at startup and exits with a clear message on a mismatch,
-so drift fails loudly instead of erroring deep in a query with a missing
-attribute or key.
+``requirements_pipeline.txt`` pins a compatible version, but nothing guarantees
+the interpreter actually running these scripts matches it -- a stale venv, a
+site-packages copy shadowing it, or a compute node on a different environment
+all drift silently. This checks the *installed* version at startup so drift
+fails loudly instead of erroring deep in a query on a missing attribute.
 
-Shared by submit_uber_pipeline.py and resubmit_uber_pipeline.py.
+Shared by every tool that configures a backend. resubmit_uber_pipeline.py is
+deliberately not one of them: it configures none of its own.
 """
 import sys
 from importlib.metadata import PackageNotFoundError, version

@@ -1,4 +1,3 @@
-threads = 32
 file-type = obj
 import-pgs-scan = True
 describer-method = SIFT
