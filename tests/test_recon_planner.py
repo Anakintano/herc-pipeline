@@ -1240,13 +1240,22 @@ def containers(tmp_path, *names):
 
 def test_pgs_recon_is_pinned_to_the_version_the_chain_needs():
     # `--from`/`--to` and the `pgs-recon.json` manifest are both 2.0 features.
-    # The floor is `alpha.9` for `--mvs-decimate` and `--decimate-ratio`, which
+    # The floor was `alpha.9` for `--mvs-decimate` and `--decimate-ratio`, which
     # every stage job states. `alpha.8` exits 2 on them in `calibrate`, at
     # argument parsing -- cheap as these go, but a whole chain queued to die at
     # link one. It also read a zero `--decimate-max-error` as "drop the stage",
     # which this pipeline now states to mean "no deviation check", so an older
     # image would silently ship an undecimated mesh rather than fail.
-    assert common.CONTAINER_MIN_VERSIONS['pgs-recon'] == '>=2.0.0-alpha.9'
+    #
+    # `alpha.10` raises it: that build deletes `pgs-calibrate` and replaces it
+    # with `pgs-localize`, which `pipeline_registration` now calls. This is the
+    # one bump where an older container does NOT fail at argument parsing --
+    # `alpha.9` still carries a working `pgs-calibrate`, so a chain resolving it
+    # would register every dataset down the old sparse path, which produced a
+    # pose and passed its own validation on all twelve measured datasets while
+    # being wrong on six. A feature during the transition and a trap afterwards,
+    # which is why the floor moves rather than the call being made conditional.
+    assert common.CONTAINER_MIN_VERSIONS['pgs-recon'] == '>=2.0.0-alpha.10'
 
 
 def test_registration_toolkit_is_pinned_for_canonical_orientation():
@@ -1258,13 +1267,14 @@ def test_registration_toolkit_is_pinned_for_canonical_orientation():
 
 
 @pytest.mark.parametrize('name', [
-    'pgs-recon-2.0.0-alpha.9.sif',   # the build --mvs-decimate lands in
-    'pgs-recon-2.0.0-alpha.10.sif',  # prerelease ordering is numeric, not lexical
+    'pgs-recon-2.0.0-alpha.10.sif',  # the build pgs-localize lands in; also
+                                     # prerelease ordering is numeric, not
+                                     # lexical, so this sorts above alpha.9
     'pgs-recon-2.0.0-rc1.sif',
     'pgs-recon-2.0.0.sif',           # the release, whenever it lands
     'pgs-recon-2.1.0.sif',
 ])
-def test_every_build_from_alpha_9_on_qualifies(tmp_path, name):
+def test_every_build_from_alpha_10_on_qualifies(tmp_path, name):
     # The pin still has to name a prerelease: 2.0.0 is unreleased, and semver
     # sorts all of them below it, so a plain `>=2.0.0` would refuse every
     # container that can run this pipeline.
@@ -1279,7 +1289,8 @@ def test_every_build_from_alpha_9_on_qualifies(tmp_path, name):
                                   'pgs-recon-2.0.0-alpha.5.sif',
                                   'pgs-recon-2.0.0-alpha.6.sif',
                                   'pgs-recon-2.0.0-alpha.7.sif',
-                                  'pgs-recon-2.0.0-alpha.8.sif'])
+                                  'pgs-recon-2.0.0-alpha.8.sif',
+                                  'pgs-recon-2.0.0-alpha.9.sif'])
 def test_an_earlier_2_0_0_alpha_no_longer_qualifies(tmp_path, name):
     # Each was admitted by the pin that stood here in its day, and each is
     # refused now because the recon chain calls what landed later:
@@ -1288,6 +1299,12 @@ def test_an_earlier_2_0_0_alpha_no_longer_qualifies(tmp_path, name):
     # `--drop-below-ground` for alpha.5 and `--mvs-coarsen` for alpha.6. Only
     # alpha.4 and alpha.6 fail cheaply -- `calibrate` rejects an unknown flag at
     # argument parsing -- and the rest cost an hour of `finish` first.
+    #
+    # `alpha.9` joins them for a different reason, and the only one on this list
+    # that is not a missing flag: it predates `pgs-localize`, so registration
+    # would fall back to nothing -- there is no fallback, the call simply is not
+    # there. It is also the only entry whose failure would otherwise be silent,
+    # since `pgs-calibrate` still exists in it and still produces a pose.
     root = containers(tmp_path, name)
     with pytest.raises(SystemExit, match='2.0.0'):
         common.resolve_container('pgs-recon', root)

@@ -21,9 +21,16 @@ from packaging.specifiers import SpecifierSet
 # backoff + per-request timeouts that ride over the nightly Neo4j offline-backup
 # window (during which the server now returns 503 instead of a misleading 404),
 # so the stage jobs that report their outcome back to hercdb survive a backup or
-# restart instead of failing. Require >=0.3.0 and stay below the next breaking
-# line.
-SUPPORTED_HERCDB = SpecifierSet(">=0.3.0,<0.4")
+# restart instead of failing. 0.3.4 exposes pipeline outputs as dataset types
+# (PGSProcessed/SpectralProcessed/Registered/WebProcessed) and gives them the
+# `complete` flag common.dataset_is_usable() gates on -- without both, the
+# registration and webify submitters' pickers ask for a type the server rejects,
+# or hide every dataset they do get back. 0.3.5 then records a REG or WEB
+# process whose inputs came from an *earlier* pipeline, which is every
+# registration-only and webify-only submission: before it, those pipelines queued
+# fine but recorded nothing, and a headless batch exited 1 on a clean run. Require
+# >=0.3.5 and stay below the next breaking line.
+SUPPORTED_HERCDB = SpecifierSet(">=0.3.5,<0.4")
 
 
 def check_hercdb_version() -> str:

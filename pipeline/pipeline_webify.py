@@ -10,6 +10,7 @@ import re
 import sys
 from datetime import datetime as dt, timezone as tz
 from pathlib import Path
+from typing import Sequence
 import json
 
 from educelab.hpc.lmod import module
@@ -57,15 +58,41 @@ MESH_UNITS = 'cm'
 # Credit / copyright line stamped into every object manifest.
 CREDIT = '(c) University of Kentucky. All rights reserved.'
 
-# No-data back-fill color, applied to the default (RGB) variant only. The
+# No-data back-fill color, applied to the default (color) variant only. The
 # spectral and PGS retextures fill unprojected texels with pure black
 # (pgs-retexture --empty-color 0); declaring that as the no-data color makes
 # preppy dilate the nearest chart pixels over those black edges before KTX2
-# encoding, so mipmaps don't bleed black into the atlas. Applied to RGB alone:
+# encoding, so mipmaps don't bleed black into the atlas. Applied to color alone:
 # on the analytical IR passes (IR1050 FE*, PGS IR940) a legitimately-black texel
 # carries carbon/ink signal that must not be dilated over, so those variants
 # keep their raw atlas.
 RGB_NODATA_FILL = '#000000'
+
+# Whether the finished dataset is moved out of the working directory into the
+# processed tree. On for every real run; --no-publish is for looking at a test
+# build, where what you want -- the glb variants, the object manifest, the JPEG
+# ladder -- is easier to reach where it was made than in the processed tree, and
+# a throwaway derivative set has no business being published at all.
+PUBLISH_DEFAULT = True
+
+_PUBLISH_FLAG_TOKENS = {'--publish': True, '--no-publish': False}
+
+
+def publishes(flags: Sequence[str] = ()) -> bool:
+    """Whether a run with these flags publishes its dataset, per --no-publish.
+
+    Lets the submitter learn from an operator's stage flags that there will be
+    nothing at the published path for an archive transfer to send, without
+    running the job first. The last token wins, as argparse would have it.
+
+    The twin of `pipeline_registration.publishes()`; this script takes no `--`
+    either, so every flag it is handed is its own.
+    """
+    publish = PUBLISH_DEFAULT
+    for token in flags:
+        if token in _PUBLISH_FLAG_TOKENS:
+            publish = _PUBLISH_FLAG_TOKENS[token]
+    return publish
 
 
 def _build_format_args(jpg_dir: Path):
@@ -121,6 +148,14 @@ def main():
     # default is the standalone-run fallback, not where the pipeline publishes.
     env_args.add_argument('--processed-root', type=Path,
                           default=_LAYOUT.processed_dir(PROCESSED_TYPE_WEB))
+    # Nothing downstream can read the result with this off: the published path is
+    # what the submitter told hercdb and what an archive transfer would send.
+    env_args.add_argument('--publish', default=PUBLISH_DEFAULT,
+                          action=argparse.BooleanOptionalAction,
+                          help='Move the finished dataset into the processed '
+                               'tree and remove the working directory. '
+                               '--no-publish leaves the whole working directory '
+                               'in place, for inspecting a test run.')
 
     cnt_args = parser.add_argument_group('containers')
     cnt_args.add_argument('--prep-container', type=Path, default=None,
@@ -226,7 +261,14 @@ def main():
     pipeline_meta.write_metadata(working_dir, job_metadata)
 
     # get list of mesh files from processed directory
-    rgb_mesh = require_n(reg_dir, '*RGB.obj', logger=logger)
+    # '*_CIELAB.obj' and not the old '*RGB.obj': registration now also emits an
+    # 8-bit '*_sRGB.obj' convenience mesh, which the old glob would match -- and
+    # with cnt=1 that is a hard failure rather than a wrong pick, but either way
+    # the web derivatives must come off the 16bpc CIELab master. Converting Lab
+    # to sRGB once, here, from full depth is the whole reason this stage exists;
+    # sourcing the already-quantized sRGB atlas would stack a second generation
+    # of loss under preppy's KTX2 encode for no gain.
+    cielab_mesh = require_n(reg_dir, '*_CIELAB.obj', logger=logger)
     # Every IR1050 enhancement-pass mesh (FE1..FEn, one per
     # pipeline_spectral.ENHANCEMENT_PASSES entry); each becomes its own variant.
     ir_meshes = sorted(require_n(reg_dir, '*IR1050_FE*.obj',
@@ -257,16 +299,19 @@ def main():
     # write preppy batch file
     with step(logger, 'writing prep batch file'):
         # preppy consumes a flat array of objects, each with a flat variants[]
-        # (one self-contained glb per variant, one manifest per object). RGB and
-        # the IR meshes are variants of a single object so the viewer toggles
-        # between them with the camera fixed. RGB is the default variant.
+        # (one self-contained glb per variant, one manifest per object). The
+        # color and IR meshes are variants of a single object so the viewer
+        # toggles between them with the camera fixed. Color is the default
+        # variant, and keeps the 'rgb' suffix/label it has always had: that is
+        # what it is by the time preppy has encoded it, and the published
+        # variant names are a stable web contract.
         object_id = re.sub(r'[^A-Za-z0-9]', '',
                            f'{args.group_title}{args.item_title}')
         variants = [
             {
                 'suffix': 'rgb',
                 'label': 'Spectral RGB',
-                'obj': str(rgb_mesh),
+                'obj': str(cielab_mesh),
                 'default': True,
                 'nodataFill': RGB_NODATA_FILL,
             },
@@ -330,8 +375,16 @@ def main():
     }
     pipeline_meta.finalize(working_dir, job_metadata, outputs)
 
-    # Copy to the processed directory, then drop the working directory
-    publish_dataset(working_dir, processed_dir, logger)
+    # Copy to the processed directory, then drop the working directory.
+    # --no-publish stops here instead: the dataset is finished either way -- the
+    # metadata record was closed above -- it just isn't anywhere anything else
+    # can read, which is the point when you want to look at the derivatives
+    # before they are published.
+    if args.publish:
+        publish_dataset(working_dir, processed_dir, logger)
+    else:
+        logger.info(f'--no-publish: leaving the finished dataset in '
+                    f'{working_dir}; nothing written to {processed_dir}')
 
     # Report total processing time
     job_duration = timedelta_str(dt.now(tz.utc) - job_start)

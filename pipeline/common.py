@@ -258,7 +258,7 @@ def raw_dataset_path(path, rel_raw_dir: Path) -> Path:
 # reorder derives its sampling frame from an OBB whose axis signs follow no
 # convention, so the flattened texture's orientation is unrelated to the one
 # `pgs-sfm-orient` just established -- mirrored, on our scans.
-CONTAINER_MIN_VERSIONS = {'pgs-recon': '>=2.0.0-alpha.9',
+CONTAINER_MIN_VERSIONS = {'pgs-recon': '>=2.0.0-alpha.10',
                           'registration-toolkit': '>=2.0.0-alpha.3'}
 
 
@@ -607,7 +607,10 @@ def setup_logging(level=logging.INFO, exclude=None):
 
 def find_n(directory: Path, pattern, cnt=1) -> Tuple[
     Union[Path, List[Path], None], Optional[str]]:
-    f = list(directory.glob(pattern))
+    # Hidden names are excluded: `Path.glob` matches them where `glob.glob` and
+    # the shell do not, and a macOS-staged copy carries an AppleDouble `._x.tif`
+    # beside every `x.tif`, which doubles every count here.
+    f = [q for q in directory.glob(pattern) if not q.name.startswith('.')]
     if len(f) != cnt:
         msg = f"Found {len(f)} file(s) matching pattern '{pattern}'"
         if len(f):

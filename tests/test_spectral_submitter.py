@@ -32,6 +32,7 @@ pytestmark = pytest.mark.pipeline
 from conftest import FakeBackend, FakeGlobusConfig, FakeSbatch, make_layout
 
 try:
+    import pipeline_spectral
     import submit_spectral_pipeline as spectral
     import submit_uber_pipeline
 except ImportError as e:  # pragma: no cover - depends on the installed extras
@@ -828,3 +829,119 @@ def test_save_configs_without_non_interactive_is_an_argparse_error(monkeypatch):
     with pytest.raises(SystemExit) as excinfo:
         spectral.main()
     assert excinfo.value.code == 2
+
+
+# --------------------------------------------------------------------------
+# --archive / --publish
+# --------------------------------------------------------------------------
+
+def test_no_archive_drops_the_closing_transfer(queue):
+    fake, config, _recorded = queue(archive=False)
+    assert fake.job_names() == ['stage', 'spec']
+    # Recorded in the config, so a run that did not archive cannot save one
+    # claiming it did.
+    assert config['stages']['archive']['enabled'] is False
+
+
+def test_archive_turns_a_configs_disabled_stage_back_on(queue):
+    fake, config, _recorded = queue(stages=stages(archive=False), archive=True)
+    assert fake.job_names() == ['stage', 'spec', 'archive']
+    assert config['stages']['archive']['enabled'] is True
+
+
+def test_an_unpassed_archive_flag_leaves_the_config_alone(queue):
+    # The whole reason it is tri-state: reloading a batch that had archiving off
+    # must not silently start archiving.
+    fake, _config, _recorded = queue(stages=stages(archive=False), archive=None)
+    assert fake.job_names() == ['stage', 'spec']
+
+
+def test_no_publish_reaches_the_spectral_job_and_the_config(queue):
+    fake, config, _recorded = queue(publish=False, archive=False)
+    assert fake.by_job_name('spec')[-1] == '--no-publish'
+    # In the stage's flags, not a stage of its own -- which is what carries it
+    # into the saved config and so into a resubmission.
+    assert config['stages']['spec']['flags'] == ['--no-publish']
+
+
+def test_publish_on_the_command_line_beats_a_configs_token(queue):
+    # argparse takes the last of a repeated option, so appending is how the
+    # command line wins.
+    _fake, config, _recorded = queue(
+        stages=stages(spec_flags=['--no-publish'], archive=False), publish=True)
+    assert config['stages']['spec']['flags'] == ['--no-publish', '--publish']
+    assert pipeline_spectral.publishes(config['stages']['spec']['flags'])
+
+
+def test_an_unpassed_publish_flag_leaves_the_config_alone(queue):
+    _fake, config, _recorded = queue(
+        stages=stages(spec_flags=['--log-level', 'DEBUG']), publish=None)
+    assert config['stages']['spec']['flags'] == ['--log-level', 'DEBUG']
+
+
+def test_a_no_publish_run_that_still_archives_is_refused(queue, capsys):
+    # An archive transfer of a dataset that was never published would ask Globus
+    # for a path that does not exist. main() turns the archive off for a
+    # --no-publish run, so only a batch file can ask for both.
+    with pytest.raises(SystemExit):
+        queue(stages=stages(spec_flags=['--no-publish'], archive=True))
+    assert '--no-publish' in capsys.readouterr().out
+
+
+def test_a_no_publish_config_round_trips(queue):
+    _fake, config, _recorded = queue(publish=False, archive=False)
+    reloaded = spectral.pipeline_from_config(config)
+    # Both halves survive: the flag in the spec stage, the disabled archive.
+    assert reloaded['stages']['spec']['flags'] == ['--no-publish']
+    assert reloaded['stages']['archive']['enabled'] is False
+
+
+# _spec_stage_problems() is pure -- it queues nothing and returns its problems
+# as strings -- so the tests below call it directly, with no fixture in the way.
+
+def test_an_entry_asking_for_no_publish_and_archive_is_rejected():
+    bad = entry(stages=stages(spec_flags=['--no-publish']))
+    problems = spectral._spec_stage_problems([bad])
+    assert len(problems) == 1
+    assert '--no-publish' in problems[0] and 'entry 1' in problems[0]
+
+
+def test_an_entry_that_disables_both_passes():
+    bad = entry(stages=stages(spec_flags=['--no-publish'], archive=False))
+    assert spectral._spec_stage_problems([bad]) == []
+
+
+def test_the_command_line_no_archive_rescues_an_entry():
+    # The preflight applies the overrides exactly as queue_pipeline does, so the
+    # two cannot read one entry differently.
+    bad = entry(stages=stages(spec_flags=['--no-publish']))
+    assert spectral._spec_stage_problems([bad], archive=False) == []
+
+
+def test_the_command_line_no_publish_condemns_an_otherwise_fine_entry():
+    # An entry with no flags at all still publishes by default, so --no-publish
+    # from the command line is what creates the contradiction.
+    assert len(spectral._spec_stage_problems([entry()], publish=False)) == 1
+    # ...and the implication main() applies clears it again.
+    assert spectral._spec_stage_problems([entry()], publish=False,
+                                         archive=False) == []
+
+
+def test_an_entry_with_no_stages_block_is_read_as_publishing():
+    assert spectral._spec_stage_problems([entry()]) == []
+
+
+def test_no_publish_with_archive_is_an_argparse_error(monkeypatch):
+    monkeypatch.setattr(sys, 'argv', ['submit_spectral_pipeline.py',
+                                      '--no-publish', '--archive'])
+    with pytest.raises(SystemExit) as excinfo:
+        spectral.main()
+    assert excinfo.value.code == 2
+
+
+def test_a_headless_no_publish_run_queues_no_archive_transfer(run_main):
+    code = run_main('--no-publish', cfgs=[entry()])
+    assert code == submit_uber_pipeline.EXIT_OK
+    names = [a.rsplit('-', 1)[-1] for args in run_main.sbatch().calls
+             for a in args if a.startswith('--job-name=')]
+    assert names == ['stage', 'spec']

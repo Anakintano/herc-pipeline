@@ -102,7 +102,7 @@ dataset record is the tell.
 — semver sorts every prerelease below the release, and a plain `>=2.0.0` would
 refuse all of them.
 
-**`pgs-recon >= 2.0.0-alpha.9`.** The chain requires 2.0 at all because the staged
+**`pgs-recon >= 2.0.0-alpha.10`.** The chain requires 2.0 at all because the staged
 `--from`/`--to` range is a 2.0 feature and because 2.0 renamed its manifest to
 `pgs-recon.json`, freeing `metadata.json` for the dataset record. Within the 2.0
 line, what each older alpha would cost:
@@ -115,11 +115,27 @@ line, what each older alpha would cost:
 | `alpha.5` | `--drop-below-ground` | rejected at argument parsing |
 | `alpha.6` | the `coarsen` stage, `--mvs-coarsen` | rejected at argument parsing |
 | `alpha.7`, `alpha.8` | `--mvs-decimate`, `--decimate-ratio` | rejected at argument parsing |
+| `alpha.9` | `pgs-localize` | **registers down the old path and says nothing** |
 
-**`alpha.8` is the one worth calling out.** It would read the zero
-`--decimate-max-error` this pipeline states to mean "no deviation check" as "drop
-the stage" — so rather than failing on a flag it would quietly ship an undecimated
-mesh.
+**Two of these fail quietly, and they are the two worth knowing.**
+
+`alpha.8` would read the zero `--decimate-max-error` this pipeline states to mean
+"no deviation check" as "drop the stage" — so rather than failing on a flag it
+would quietly ship an undecimated mesh.
+
+`alpha.9` is the worse of the pair. It is the last build carrying `pgs-calibrate`,
+which `alpha.10` deletes in favour of `pgs-localize`. A registration resolving it
+would not fail on a missing binary — it would take the sparse resection path,
+which over twelve measured datasets produced a pose every time, passed its own
+`validate_localized_intrinsic` every time, and was wrong on six: held-out rms of
+10.5–23.1 px against 1.8–2.5 px, with an empty gap between the clusters. The worst
+case put a handwritten annotation on the mesh as two visibly offset copies.
+
+That an older container keeps working is a feature during a transition and a trap
+after it. Raising the floor is what closes it, and it has to be the floor rather
+than a probe: there is no cheap way for the pipeline to tell a `pgs-calibrate`
+result that is right from one that is wrong — that is the entire problem — so the
+choice has to be made where the container is resolved.
 
 The flag mismatches are the cheap failures, since `calibrate` rejects an unknown
 flag at argument parsing; the rest cost an hour of `finish` first. The pin is

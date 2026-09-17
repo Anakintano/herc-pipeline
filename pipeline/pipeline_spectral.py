@@ -10,6 +10,7 @@ import shutil
 import sys
 from datetime import datetime as dt, timezone as tz
 from pathlib import Path
+from typing import Sequence
 
 from educelab.hpc.lmod import module
 from educelab.hpc.perf import timedelta_str
@@ -72,6 +73,31 @@ ENHANCEMENT_PASSES = [
 # pipeline_webify.py already sizes its expectations off len(ENHANCEMENT_PASSES).
 ENHANCEMENT_SUFFIXES = tuple(p['suffix'] for p in ENHANCEMENT_PASSES)
 
+# Whether the finished dataset is moved out of the working directory into the
+# processed tree. On for every real run; --no-publish is for checking a test
+# enhancement -- comparing passes, retuning an operator list -- without adding a
+# throwaway dataset to the processed tree that nothing will ever read.
+PUBLISH_DEFAULT = True
+
+_PUBLISH_FLAG_TOKENS = {'--publish': True, '--no-publish': False}
+
+
+def publishes(flags: Sequence[str] = ()) -> bool:
+    """Whether a run with these flags publishes its dataset, per --no-publish.
+
+    Lets the submitter learn from an operator's stage flags that there will be
+    nothing at the published path for an archive transfer to send, without
+    running the job first. The last token wins, as argparse would have it.
+
+    The twin of `pipeline_registration.publishes()`; this script takes no `--`
+    of its own either, so every flag it is handed is its own.
+    """
+    publish = PUBLISH_DEFAULT
+    for token in flags:
+        if token in _PUBLISH_FLAG_TOKENS:
+            publish = _PUBLISH_FLAG_TOKENS[token]
+    return publish
+
 
 def main():
     # parse command line options
@@ -90,6 +116,14 @@ def main():
     # publishes.
     env_args.add_argument('--processed-root', type=Path,
                           default=_LAYOUT.processed_dir(PROCESSED_TYPE_SPEC))
+    # Nothing downstream can read the result with this off: the published path is
+    # what the submitter told hercdb and what an archive transfer would send.
+    env_args.add_argument('--publish', default=PUBLISH_DEFAULT,
+                          action=argparse.BooleanOptionalAction,
+                          help='Move the finished dataset into the processed '
+                               'tree and remove the working directory. '
+                               '--no-publish leaves the whole working directory '
+                               'in place, for inspecting a test run.')
 
     cnt_args = parser.add_argument_group('containers')
     cnt_args.add_argument('--spec-an-container', type=Path, default=None,
@@ -245,8 +279,15 @@ def main():
     }
     pipeline_meta.finalize(working_dir, job_metadata, outputs)
 
-    # Copy to the processed directory, then drop the working directory
-    publish_dataset(working_dir, processed_dir, logger)
+    # Copy to the processed directory, then drop the working directory.
+    # --no-publish stops here instead: the dataset is finished either way -- the
+    # metadata record was closed above -- it just isn't anywhere anything else
+    # can read, which is the point when you want to look at the passes first.
+    if args.publish:
+        publish_dataset(working_dir, processed_dir, logger)
+    else:
+        logger.info(f'--no-publish: leaving the finished dataset in '
+                    f'{working_dir}; nothing written to {processed_dir}')
 
     # Report total processing time
     job_duration = timedelta_str(dt.now(tz.utc) - job_start)

@@ -5,6 +5,7 @@ modules. Nothing here imports the pipeline modules at module scope, so this file
 stays importable when the pipeline extra isn't installed.
 """
 
+from pathlib import Path
 
 import pytest
 
@@ -53,6 +54,12 @@ def make_layout(scratch_dir, name='lcc'):
     filling in fourteen fields: a new required field on `ClusterProfile` then
     shows up as a real cluster's value instead of breaking every fixture.
 
+    The configs dir is pointed at `scratch_dir` and given the files a deployed
+    cluster has: the shipped profile names a path on the real cluster, and the
+    submitters refuse to queue a registration without `spectral_camera.txt`
+    there. `test_registration_submitter.deploy_camera()` writes to the same
+    directory, so it can still take the file away again.
+
     Imported lazily, like everything else here, so this module stays importable
     without the pipeline extra.
     """
@@ -61,7 +68,11 @@ def make_layout(scratch_dir, name='lcc'):
     import cluster
     from common import Layout
 
-    layout = Layout(replace(cluster.load_profile(name), scratch_dir=scratch_dir))
+    configs = Path(scratch_dir) / 'herc-configs'
+    configs.mkdir(parents=True, exist_ok=True)
+    (configs / 'spectral_camera.txt').write_text('fx 21700.2\n')
+    layout = Layout(replace(cluster.load_profile(name), scratch_dir=scratch_dir,
+                            configs_dir=configs))
     layout.shared_dir.mkdir(parents=True, exist_ok=True)
     return layout
 

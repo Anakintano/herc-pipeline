@@ -183,14 +183,15 @@ consent isn't already there.
 | What | Where | Source |
 | --- | --- | --- |
 | `pgs-recon*.sif`, `registration-toolkit*.sif`, `spectral-analysis*.sif`, `preppy*.sif` | `containers_dir` | copy from the old cluster / rebuild |
-| `pgs-recon-import-global.txt` | `configs_dir` | this repo's `pipeline/configs/` |
+| `pgs-recon-import-global.txt`, `spectral_camera.txt` | `configs_dir` | this repo's `pipeline/configs/` |
 | `<container-stem>.overlay`, if used | `overlay_dir` | copy from the old cluster |
 | `~/.hercdb_client.env` | shared home, `chmod 600` | by hand (section 4) |
 | `~/.globuscp/config.toml` + `tokenstore.json` | shared home | `el-globus-config --edit` / `el-globus-login` (section 5) |
 | `~/.config/educelab-hpc/clusters.toml`, if used | home | new file (section 2) |
 
-**That is the whole list** — those four container prefixes and that one config file
-are the only paths the pipeline resolves under `containers_dir` / `configs_dir`.
+**That is the whole list** — those four container prefixes and those two config
+files are the only paths the pipeline resolves under `containers_dir` /
+`configs_dir`.
 The working trees (`<scratch_dir>/herculaneum-processing`, including `logs/` and
 `shared/`) are created automatically on first submit.
 
@@ -223,10 +224,28 @@ Three ways this bites:
 
 ### Configs and overlays
 
-`configs_dir` currently holds exactly one file the pipeline reads:
-`pgs-recon-import-global.txt`, `pipeline_recon.py`'s default `--config-file`. Copy
-it from this repo's `pipeline/configs/`. (This directory was previously named
-`mellon-configs`; rename it when copying.)
+`configs_dir` holds two files the pipeline reads, both copied from this repo's
+`pipeline/configs/`:
+
+| file | read by | override |
+| --- | --- | --- |
+| `pgs-recon-import-global.txt` | `pipeline_recon.py` | `--config-file` |
+| `spectral_camera.txt` | `pipeline_registration.py` | `--camera` |
+
+(This directory was previously named `mellon-configs`; rename it when copying.)
+
+Neither is resolved relative to its script, and **must not be**: `sbatch` is
+handed the script path, so SLURM runs a copy out of its spool directory and a
+`__file__`-relative path names something under `/var/spool` with no `configs/`
+beside it. That is also why the stage scripts call `add_cwd_to_path()` to import
+their siblings. A module that is *imported* rather than submitted resolves
+`__file__` normally, which is why `cluster.py`'s bundled `clusters.toml` is fine.
+
+Every submitter that queues a REG stage (`submit_registration_pipeline.py` and
+`submit_uber_pipeline.py`) checks for `spectral_camera.txt` at submission,
+so a cluster missing it is refused on the login node rather than after the job's
+turn in the queue. Registering without it is not possible: it carries the
+measured intrinsic and the prior pose that `pgs-localize` resects from.
 
 Overlays are optional, named after the container they belong to
 (`pgs-recon-1.2.3.overlay` for `pgs-recon-1.2.3.sif`). They are **not** looked for

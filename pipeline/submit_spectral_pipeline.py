@@ -9,7 +9,13 @@ This is the submitter that first wired up unattended operation, though the
 plumbing lives in `submit_uber_pipeline` with everything else shared -- see
 `add_headless_args()` and `preflight_batch()` there.
 
-See README.md's "Spectral-only and recon-only submitters" and "Headless
+Two tri-state flags exist for testing an enhancement: `--no-archive` (drop the
+closing transfer) and `--no-publish` (a `pipeline_spectral.py` flag that leaves
+the whole working directory in place, and therefore implies `--no-archive`).
+Tri-state so that unset defers to a loaded config and a debugging batch
+resubmits unchanged.
+
+See README.md's "Cut-down submitters" and "Headless
 batches".
 """
 import argparse
@@ -26,6 +32,9 @@ from educelab.hpc.slurm import add_cwd_to_path
 # add cwd to path so the local cluster/common modules import under slurm
 add_cwd_to_path()
 import cluster
+# The publish rule lives with the script that applies it, so this submitter can
+# never decide a run publishes when the stage job would not.
+import pipeline_spectral
 from common import (Layout, PROCESSED_TYPE_SPEC,
                     REL_RAW_DIR_SPEC, raw_dataset_path,
                     processed_rel_dir, setup_logging, load_config_file)
@@ -79,6 +88,69 @@ _HEADLESS_DATASET_KEYS = ('spec',)
 _CONTAINERS = ('spectral-analysis',)
 
 
+def _with_publish_flag(flags, publish):
+    """A spec stage's flags with `--publish`/`--no-publish` stated, or unchanged.
+
+    `publish` is None when the operator didn't pass the flag, leaving whatever the
+    config's flags said. The token goes last, which is what makes the command line
+    beat one a config already carried: argparse takes the last of a repeated
+    option.
+    """
+    flags = list(flags)
+    if publish is None:
+        return flags
+    return [*flags, '--publish' if publish else '--no-publish']
+
+
+def _spec_stage_problems(cfgs, archive=None, publish=None):
+    """What an unattended batch's spec flags say that only this script can read.
+
+    One rule, and without it it is a mid-batch `sys.exit(1)` from
+    queue_pipeline() with the entries before it already in the scheduler:
+    `--no-publish` means nothing reaches the processed tree, so an archive
+    transfer of it would ask Globus for a path that does not exist.
+
+    `archive` and `publish` are applied here exactly as queue_pipeline() applies
+    them, so the preflight and the submission cannot read one entry differently;
+    None means the flag wasn't passed and the entry decides.
+    """
+    problems = []
+    if not isinstance(cfgs, list):
+        return problems
+    for i, cfg in enumerate(cfgs):
+        if not isinstance(cfg, dict):
+            continue
+        stages = cfg.get('stages') or {}
+        stage = stages.get('spec')
+        if stage is None:
+            # No stages block, or none for this stage: the same as an empty flag
+            # list, which a command-line override still applies to.
+            flags = []
+        elif not isinstance(stage, dict):
+            continue
+        else:
+            flags = stage.get('flags')
+            if not isinstance(flags, list) or not all(isinstance(f, str)
+                                                      for f in flags):
+                continue
+        flags = _with_publish_flag(flags, publish)
+        # The entry's own archive stage, which defaults to enabled, unless the
+        # command line overrode it.
+        archiving = archive
+        if archiving is None:
+            entry_archive = stages.get('archive')
+            archiving = (entry_archive.get('enabled')
+                         if isinstance(entry_archive, dict) else True)
+        if archiving and not pipeline_spectral.publishes(flags):
+            problems.append(
+                f'{uber._entry_label(i, cfg)}: spec stage flags say '
+                f'--no-publish, so nothing will reach the processed tree, but '
+                f'the archive stage is enabled and would transfer it. Disable '
+                f'the archive stage too (or pass --no-archive), or drop '
+                f'--no-publish.')
+    return problems
+
+
 def configure_pipeline(tray):
     """Configure one spectral pipeline, or None if the tray has no usable scan."""
     print('Selecting Spectral dataset...')
@@ -113,8 +185,9 @@ def pipeline_from_config(cfg):
 
 
 def queue_pipeline(pipeline_name, spec, group_title, item_title,
-                   object_name=None, dry_run=False, cpu_partition=None,
-                   artifact_uuid=None, record=True, layout=None, **kwargs):
+                   object_name=None, archive=None, publish=None, dry_run=False,
+                   cpu_partition=None, artifact_uuid=None, record=True,
+                   layout=None, **kwargs):
     # Shadows the imported object_name() for this function's body, which needs
     # the config value rather than the tray helper. Backstop gate: see the same
     # call in submit_uber_pipeline.queue_pipeline().
@@ -172,10 +245,39 @@ def queue_pipeline(pipeline_name, spec, group_title, item_title,
     config['stages'] = {k: given.get(k, {'enabled': True, 'flags': []})
                         for k in STAGE_KEYS}
 
+    # --archive/--no-archive, when it was passed. None means "whatever the stages
+    # say", so an unpassed flag cannot overrule a loaded config. Applied to
+    # `config['stages']` so the saved config records what actually ran; the
+    # corollary is that reloading it keeps archiving off until --archive.
+    if archive is not None:
+        config['stages']['archive'] = {**config['stages']['archive'],
+                                       'enabled': archive}
+
+    # --publish/--no-publish, likewise when it was passed. It is a
+    # pipeline_spectral flag rather than a stage of its own, so it is stated in
+    # the spec stage's flags -- which is what carries it into the saved config.
+    config['stages']['spec'] = {
+        **config['stages']['spec'],
+        'flags': _with_publish_flag(config['stages']['spec']['flags'], publish)}
+
     # determine the stages we're going to queue
     run_staging = config['stages']['staging']['enabled']
     run_spec = config['stages']['spec']['enabled']
     run_archive = config['stages']['archive']['enabled']
+
+    # An archive transfer of a dataset that was never published would ask Globus
+    # for a path that does not exist. main() refuses the two flags together and
+    # applies the implication, so reaching here means a batch file asking for
+    # both -- name it rather than dropping a stage the file asked for.
+    if run_spec and run_archive and not pipeline_spectral.publishes(
+            config['stages']['spec']['flags']):
+        print_fmt(HTML(
+            '<ansired>ERROR: the spec stage flags say --no-publish, so no '
+            'dataset will be written to the processed tree, but the archive '
+            'stage is enabled and would transfer it. Disable the archive stage '
+            'too, or drop --no-publish.</ansired>'))
+        if not dry_run:
+            sys.exit(1)
 
     # The spectral stage is the whole point of this pipeline, so unlike the uber
     # submitter -- where a disabled stage means "reuse an existing dataset that
@@ -289,6 +391,30 @@ def main():
                         help='Record submitted pipelines/processes in hercdb '
                              '(default: on for a real submission, off under '
                              '--dry-run).')
+    # Tri-state on purpose (see queue_pipeline): unset leaves the decision to
+    # the loaded config's `stages`, so reloading a batch that had archiving off
+    # doesn't need the flag repeated, and `--archive` can turn it back on.
+    parser.add_argument('--archive', action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help='Transfer the finished dataset back to the '
+                             'archive endpoint (default: on, or whatever a '
+                             'loaded config recorded). --no-archive leaves the '
+                             'dataset on the cluster only, which is what you '
+                             'want while testing: nothing is uploaded, and the '
+                             'saved config records that it was not.')
+    # Passed through to pipeline_spectral.py as a spec stage flag; tri-state for
+    # the same reason as --archive. Implies --no-archive (see below), so the
+    # usual debugging invocation is this flag on its own.
+    parser.add_argument('--publish', action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help='Move the finished dataset into the cluster\'s '
+                             'Processed/ tree (default: on, or whatever a '
+                             'loaded config\'s spec flags recorded). '
+                             '--no-publish leaves the whole working directory '
+                             'in place for inspection -- every enhancement pass '
+                             'included -- publishes nothing, and turns the '
+                             'archive transfer off with it. It is not recorded in '
+                             'hercdb either.')
     parser.add_argument('--cluster', default=None,
                         help='Cluster profile to submit against (overrides '
                              '$EL_CLUSTER and the config\'s active key).')
@@ -302,6 +428,20 @@ def main():
     uber.add_headless_args(parser)
     args = parser.parse_args()
     uber.validate_headless_args(parser, args)
+    # Nothing lands in the processed tree for an archive transfer to send, so
+    # asking for both is a contradiction rather than a preference.
+    if args.publish is False and args.archive:
+        parser.error('--archive cannot be used with --no-publish: an unpublished '
+                     'dataset stays in the working directory, and there is '
+                     'nothing at the published path to transfer')
+    # The implication, so the debugging case is one flag rather than two. Said
+    # out loud, because a run that uploads nothing is worth being sure about.
+    archive = args.archive
+    if args.publish is False and archive is None:
+        archive = False
+        print_fmt(HTML('<ansiyellow>--no-publish: nothing will be published to '
+                       'the processed tree, so the archive transfer is off '
+                       'too.</ansiyellow>'))
     # Set before anything can reach a prompt or a login, so the top-level
     # interrupt handler below knows not to call an EOF a clean cancel.
     uber.set_headless(args.non_interactive)
@@ -366,6 +506,11 @@ def main():
                         # A dry run is side-effect-free and skips the login
                         # (which writes tokens to disk), so it cannot check this.
                         globus=not args.dry_run)
+                    # What only this submitter can read out of an entry's spec
+                    # flags, which is otherwise a mid-batch exit in
+                    # queue_pipeline().
+                    problems.extend(_spec_stage_problems(
+                        cfgs, archive=archive, publish=args.publish))
                     if problems:
                         uber.reject_batch(problems)
                 pipelines = [pipeline_from_config(cfg) for cfg in cfgs]
@@ -421,7 +566,17 @@ def main():
     # can only be removed by an admin running el-hercdb-pipeline-cleanup.
     record = args.record_pipeline
     if record is None:
-        record = not args.dry_run
+        # --no-publish counts as a dry run for this: the process would be
+        # recorded with an output_path nothing ever writes, and hercdb reports a
+        # processed dataset as complete once its process completes -- so the
+        # phantom is offered by the downstream submitters' pickers and staged by
+        # a transfer that cannot find it. --record-pipeline still forces it.
+        record = not args.dry_run and args.publish is not False
+        if not record and not args.dry_run:
+            print_fmt(HTML('<ansiyellow>--no-publish: nothing is published, so '
+                           'the pipeline is not recorded in hercdb. Pass '
+                           '--record-pipeline to record it anyway.'
+                           '</ansiyellow>'))
 
     # Held by the caller rather than read off run_batch()'s return value: sbatch
     # exits the process when a submission fails, so a partial batch never gets
@@ -433,6 +588,8 @@ def main():
         run_batch(
             pipelines,
             lambda p: queue_pipeline(**p,
+                                     archive=archive,
+                                     publish=args.publish,
                                      dry_run=args.dry_run,
                                      cpu_partition=args.cpu_partition,
                                      record=record,

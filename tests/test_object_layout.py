@@ -434,3 +434,35 @@ def test_an_exists_error_is_recognised_from_the_code_or_the_message():
     assert not pipeline_transfer._is_exists_error(
         FakeTransferAPIError('ExternalError.MkdirFailed.NoSuchFile',
                              'No such file or directory'))
+
+
+class TestFindNHiddenFiles:
+    """`find_n` must not count hidden siblings.
+
+    `Path.glob` matches leading-dot names where `glob.glob` and the shell do not,
+    so a macOS-staged copy -- which carries an AppleDouble `._x.tif` beside every
+    `x.tif` -- made `require_n(spec_dir, '*_PSC.tif')` find two files and exit 1.
+    """
+
+    def test_appledouble_sibling_is_ignored(self, tmp_path):
+        from common import find_n
+        (tmp_path / 'scan_PSC.tif').touch()
+        (tmp_path / '._scan_PSC.tif').touch()
+        found, msg = find_n(tmp_path, '*_PSC.tif')
+        assert msg is None
+        assert found.name == 'scan_PSC.tif'
+
+    def test_hidden_only_still_misses(self, tmp_path):
+        from common import find_n
+        (tmp_path / '._scan_PSC.tif').touch()
+        found, msg = find_n(tmp_path, '*_PSC.tif')
+        assert found is None
+        assert 'Found 0' in msg
+
+    def test_real_multiples_still_caught(self, tmp_path):
+        from common import find_n
+        (tmp_path / 'a_PSC.tif').touch()
+        (tmp_path / 'b_PSC.tif').touch()
+        found, msg = find_n(tmp_path, '*_PSC.tif')
+        assert found is None
+        assert 'Found 2' in msg

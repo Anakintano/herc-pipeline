@@ -244,8 +244,14 @@ was given as well as the one it hit.
 | key | |
 |---|---|
 | `output_stem` | filename stem |
-| `focal_length` | known spectral-camera focal in pixels, passed to `pgs-calibrate --focal-length` |
+| `camera_file` | path to the camera file passed to `pgs-localize --camera` |
+| `camera_file_contents` | that file's text, verbatim — the measured intrinsic the registration rests on. Recorded in full because the file is bundled with the code and re-measured in place, so a path alone points at whatever it says *now* |
+| `reg_band_pattern` | glob for the localization query (hardcoded `"*MB940IR_*_FN.tif"`) |
+| `reg_band` | filename the glob resolved to |
+| `expected_standoff_cm`, `standoff_tolerance_cm` | the standoff gate, in cm |
+| `mesh_z_extent_cm` | Z range of the centered mesh. Recorded because the standoff expectation is fixed while the scene origin is the mesh's OBB centre, so a sample much taller than the validated corpus moves the solved standoff for a reason that is not a fault; outside `VALIDATED_MESH_Z_EXTENT_CM` a failed standoff row is downgraded to review |
 | `ir_diff_enhancement` | enhancement pass targeted by the IR alignment diff (hardcoded, e.g. `"FE1"`) |
+| `allow_gate_failure` | bool — the run retextured through a camera that failed a gate |
 | `skip_uuid_mismatch` | bool, also in top-level `overrides` |
 
 #### `pipeline_webify`
@@ -273,7 +279,7 @@ the directory containing `metadata.json`; lists of files are arrays of these.
 |---|---|
 | `pgs_processed` | `final_mesh` (reordered), `centered_original_mesh`, `ir940_mesh`, `depth_map`, `depth_map_preview`, `intermediate_archive` |
 | `spectral_processed` | `color_image`, `normalized_images` (list), `enhanced_images` (list). No intermediate archive |
-| `registration` | `spectral_rgb_mesh`, `spectral_ir_meshes` (list), `rgb_alignment_diff`, `ir_alignment_diff`, `intermediate_archive` |
+| `registration` | `spectral_cielab_mesh` (16bpc CIELab master), `spectral_srgb_mesh` (8-bit sRGB convenience copy of the same geometry), `spectral_ir_meshes` (list), `rgb_alignment_diff`, `ir_alignment_diff`, `localize_report`, `localize_qa_render` (list — the render at the solved pose and its difference against the query), `intermediate_archive` |
 | `web` | `voyager_package` (list — recursive enumeration of everything in `voyager/`), `web_jpgs` (list of `jpg/*.jpg`), `intermediate_archive` |
 
 **`depth_map` is the full-bit-depth float TIFF and is the artifact to measure

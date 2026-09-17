@@ -10,12 +10,15 @@ record submitted pipelines and their progress.
 
 Two constraints before extending it:
 
-* ``ds_type`` may only ever be ``"PGSRaw"`` or ``"SpectralRaw"``, by accident.
+* ``ds_type`` may only ever be a ``DatasetType`` whose name and value match.
   The direct backend resolves ``DatasetType(ds_type)`` **by value** while the
-  REST server resolves ``DatasetType[dataset_type]`` **by name**, and the third
-  member spells those differently (``FlatbedScan`` vs ``FlatbedScanDataset``).
-  ``get_all_datasets_for_pherc`` therefore exposes no type filter at all --
-  callers filter on the returned record's ``type`` field.
+  REST server resolves ``DatasetType[dataset_type]`` **by name**, so a member
+  spelling the two differently works through one backend and raises through the
+  other. That rules out ``FlatbedScan`` (value ``FlatbedScanDataset``) and
+  nothing else: the two raw types and the four pipeline-output types readable
+  from 0.3.4 on (``PGSProcessed``, ``SpectralProcessed``, ``Registered``,
+  ``WebProcessed``) all match. ``get_all_datasets_for_pherc`` exposes no type
+  filter at all -- callers filter on the returned record's ``type`` field.
 * No read method takes hercdb's ``newest_completed`` flag: its server-side
   filter would hide exactly the incomplete records ``list_datasets.py`` is asked
   to explain.

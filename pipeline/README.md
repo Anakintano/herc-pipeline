@@ -1,7 +1,7 @@
 # Herculaneum processing pipeline
 
 Submits and runs the cluster pipelines that turn raw PGS and spectral scans into
-published datasets. Three drivers submit; the `pipeline_*.py` scripts are what
+published datasets. Five drivers submit; the `pipeline_*.py` scripts are what
 the Slurm jobs run.
 
 Design rationale, measurements and the history behind the defaults live in
@@ -25,12 +25,14 @@ python3 -m pip install -r requirements_pipeline.txt   # in project root
 source venv/bin/activate
 el-globus-login                        # see "Globus" below
 
-python3 submit_uber_pipeline.py        # everything
-python3 submit_spectral_pipeline.py    # stage, spectral, archive
-python3 submit_recon_pipeline.py       # stage, 3D recon, archive
+python3 submit_uber_pipeline.py          # everything
+python3 submit_spectral_pipeline.py      # stage, spectral, archive
+python3 submit_recon_pipeline.py         # stage, 3D recon, archive
+python3 submit_registration_pipeline.py  # stage, 2D->3D registration, archive
+python3 submit_webify_pipeline.py        # stage, web prep, archive
 ```
 
-All three ask for the same three per-tray names — pipeline name, group title,
+They all ask for the same three per-tray names — pipeline name, group title,
 item title — prefilled from the tray record. **Up (or Ctrl-P) goes back to the
 previous one**, keeping what you typed. Ctrl-C abandons the run; Ctrl-D at a text
 prompt stops it cleanly.
@@ -110,9 +112,21 @@ submitting, because Globus creates only the leaf of a recursive transfer.
 ## hercdb
 
 The submit scripts look up samples/datasets and record the pipelines they submit.
-Requires `educelab-hercdb>=0.3.0,<0.4`; `_hercdb_compat.py` enforces that at
+Requires `educelab-hercdb>=0.3.5,<0.4`; `_hercdb_compat.py` enforces that at
 startup. With the default `client` backend the serving host must also be on
-`v0.3.0` — the local pin governs only `direct`.
+`v0.3.5` — the local pin governs only `direct`, and **nothing checks the server's
+version**, so a stale serving host fails quietly rather than at startup.
+
+The floor is 0.3.5 for the registration and webify submitters' sake, in two
+steps. 0.3.4 exposes pipeline outputs as dataset types (`PGSProcessed`,
+`SpectralProcessed`, `Registered`, `WebProcessed`) and gives them the `complete`
+flag `common.dataset_is_usable()` gates on; without both, their pickers find
+nothing. 0.3.5 then records a REG or WEB process whose inputs came from an
+earlier pipeline — which is *every* run of either, since each mints a fresh
+`uber_job_id` with one stage in it. Before it, those pipelines queued fine but
+hercdb recorded nothing, and a headless batch exited `1` on a clean run. The
+other tools work against anything `>=0.3.0`; the floor is shared because the
+version guard is.
 
 ### Backend
 
@@ -196,56 +210,100 @@ Exit codes: `0` found, `2` unknown P.Herc. or no selection, `1` connection/auth
 failure; with several numbers the worst wins. The fuzzy-match picker only opens on
 a terminal — piped or under `--json` it prints candidates and exits `2`.
 
-## Spectral-only and recon-only submitters
+## Cut-down submitters
 
-Both are `submit_uber_pipeline.py` with everything else removed, importing the
-shared parts (tray/dataset selection, fuzzy P.Herc. match, naming, the raw-path
-shim, hercdb recording, batch-file and interrupt handling) rather than copying
-them.
+All four are `submit_uber_pipeline.py` with everything else removed, importing
+the shared parts (tray/dataset selection, fuzzy P.Herc. match, naming, the
+raw-path shim, hercdb recording, batch-file and interrupt handling) rather than
+copying them.
 
 ```shell
 python3 submit_spectral_pipeline.py
+python3 submit_registration_pipeline.py
+python3 submit_webify_pipeline.py
 python3 submit_recon_pipeline.py
-python3 submit_recon_pipeline.py --no-archive     # don't upload the result
-python3 submit_recon_pipeline.py --no-publish     # ...and don't move it either
 python3 submit_recon_pipeline.py --no-gpu         # densify/refine on CPU nodes
 
-# either one:
+# any of them:
+  --no-archive                                    # don't upload the result
+  --no-publish                                    # ...and don't move it either
   -n / --dry-run                                  # preflight only
   --load-config batch.json
   --non-interactive --load-config batch.json      # headless
 ```
 
-| | spectral-only | recon-only |
-|---|---|---|
-| dataset selected | `SpectralRaw` only | `PGSRaw` only |
-| jobs | 3 | 3 + the recon chain's 5 stages + sentinel |
-| hercdb process | one `SPEC` | one `PGS`, against the `finish` job |
-| containers resolved | spectral-analysis | pgs-recon, registration-toolkit |
-| `--gpu`/`--gpu-partition` | no (nothing touches CUDA) | yes (densify, refine) |
-| failure sentinel | no (each job carries `--mail-type`) | yes |
+| | spectral-only | recon-only | registration-only | webify-only |
+|---|---|---|---|---|
+| dataset selected | `SpectralRaw` | `PGSRaw` | `PGSProcessed` **and** `SpectralProcessed` | those two **and** `Registered` |
+| inputs are | raw scans | raw scans | already-published datasets | already-published datasets |
+| jobs | 3 | 3 + the recon chain's 5 stages + sentinel | 3 | 3 |
+| hercdb process | one `SPEC` | one `PGS`, against the `finish` job | one `REG` | one `WEB` |
+| containers resolved | spectral-analysis | pgs-recon, registration-toolkit | pgs-recon, registration-toolkit | preppy |
+| `--gpu`/`--gpu-partition` | no (nothing touches CUDA) | yes (densify, refine) | no (nothing touches CUDA) | no (nothing touches CUDA) |
+| failure sentinel | no (each job carries `--mail-type`) | yes | no | no |
 
-Disabling the one stage that produces a dataset (`spec`, `pgs`) is refused: the
-archive transfer depends on it, so the pipeline would do nothing.
+Disabling the one stage that produces a dataset (`spec`, `pgs`, `reg`, `webify`)
+is refused: the archive transfer depends on it, so the pipeline would do nothing.
 
-**Recon-only test flags.** `--no-archive` drops the closing transfer but still
-publishes to the cluster's `Processed/` tree. `--no-publish` is a
-`pipeline_recon.py` flag that skips the last step of `finish` entirely — nothing
-is rsynced out and the working directory survives with all its intermediates — so
-it **implies `--no-archive`** (`--no-publish --archive` is refused). Both are
-tri-state: unset defers to a loaded config, so a debugging batch resubmits
-unchanged. Neither changes hercdb, so a `--no-publish` run records a path that
-never gets created — pair it with `--no-record-pipeline`. Cleanup is manual:
+**Registration-only and webify-only consume processed datasets**, which makes
+them different from the other two in three ways worth knowing before you use
+them. Webify-only takes a third such input — the registration result, on top of
+the PGS and spectral datasets — since its three mesh sources live in different
+published datasets.
+
+*They need `educelab-hercdb>=0.3.5`.* Before 0.3.4 pipeline outputs are written
+as nodes but cannot be read back, so there is nothing for the picker to list;
+before 0.3.5 the run records nothing once submitted. The startup guard covers the
+`direct` backend; with `client` the **serving host** must be on 0.3.5 too, and
+nothing verifies that — the picker asks for a `dataset_type` the server rejects.
+
+*No raw-path shim.* A processed dataset's `path` is data-root-relative as hercdb
+holds it — it is the `output_path` the producing pipeline recorded — so
+`common.raw_dataset_path()` is deliberately **not** applied. A record whose path
+is not under `Processed/` is refused rather than re-rooted.
+
+*An uber config is refused here, not part-run.* The raw submitters spot somebody
+else's config by the dataset key it carries; every key these two use (`pgs`,
+`spec`, `reg`) is their own, so the tell is the record's `type` instead. An uber
+or recon config's `pgs` is a **raw** scan, and a raw daily holds no mesh and no
+enhanced bands — so it is turned away interactively as well as headlessly, naming
+the record it found. (Webify-only also refuses it for the `reg` dataset an uber
+config does not carry at all.)
+
+**Test flags.** `--no-archive` drops the closing transfer but still publishes
+to the cluster's `Processed/` tree. `--no-publish` is a stage-script flag
+(`pipeline_spectral.py`, `pipeline_recon.py`, `pipeline_registration.py`,
+`pipeline_webify.py`) that skips publishing entirely — nothing is rsynced out
+and the working directory survives with all its intermediates — so it **implies
+`--no-archive`** (`--no-publish --archive` is refused). Both are tri-state: unset
+defers to a loaded config, so a debugging batch resubmits unchanged. `--no-publish`
+also implies `--no-record-pipeline`: the process would otherwise be recorded with an
+output path nothing ever writes, and hercdb calls a processed dataset complete as soon
+as its process completes, so the phantom turns up in the downstream submitters' pickers.
+Pass `--record-pipeline` to record it anyway. Cleanup is manual:
 `<scratch>/herculaneum-processing/<dataset name>/`.
+
+`--publish` lives in the stage's `flags` rather than being a stage of its own, so
+it rides into the saved config and out again on a resubmission; `--archive` is a
+stage, so it is recorded as `stages.archive.enabled`. Either way the saved config
+records what actually ran, which means reloading a `--no-archive` batch keeps
+archiving off until you pass `--archive` or edit the file. For registration,
+`--no-publish` is the flag for inspecting a solve: the pgs-localize report, the QA
+renders and the alignment diffs all survive in the working directory. For webify
+it is the flag for eyeballing a derivative set — the glb variants, the object
+manifest and the JPEG ladder — before any of it is published, and for spectral
+the flag for comparing enhancement passes before a retune is committed to.
 
 `--mvs-smooth` (recon-only) is a third tri-state and goes *after* the `--`, into
 the passthrough, because `pipeline_recon.py` does not know it.
 
 **Config files load in one direction only.** Spectral or recon → uber is refused
-(the missing `spec`/`pgs` key). Uber → either works, running that third of the
-batch, but is *silent* about the stages it drops; the config it saves drops their
-`stages` entries too. Headlessly, an uber config is **refused** and the rejection
-names the dropped stages. There is no `resubmit` counterpart — the interactive
+(the missing `spec`/`pgs` key). Uber → spectral or recon works, running that
+third of the batch, but is *silent* about the stages it drops; the config it
+saves drops their `stages` entries too. Headlessly, an uber config is **refused**
+and the rejection names the dropped stages. Uber → registration or webify is
+refused in *both* modes — see above; their inputs are the wrong kind of dataset,
+not merely a subset. There is no `resubmit` counterpart — the interactive
 stage/flag editor is `resubmit_uber_pipeline.py`, for uber configs.
 
 ## Headless batches
@@ -273,6 +331,7 @@ output is valid input. Everything is named exactly — no tray resolution, no
 |---|---|
 | `pipeline_name` | non-empty string, a single directory name; every output dataset name is built from it |
 | `spec` / `pgs` | an **object** with a non-empty `path` as hercdb records it (relative to `Dailies/Spectral/` and `Dailies/` respectively). A bare string is refused, not normalised; an absolute path is refused, because it would silently read outside the data root |
+| `spec` / `pgs` / `reg` *(registration, webify)* | the same shape, but **processed** records: `path` is data-root-relative (under `Processed/`) and `type`, when present, must be `PGSProcessed` / `SpectralProcessed` / `Registered`. A raw record is refused. Registration takes `spec` and `pgs`; webify takes all three |
 | `group_title`, `item_title` | non-empty strings |
 | `artifact_uuid` | **required here**, unlike interactively — without it nothing is recorded, and unattended that leaves a live pipeline hercdb has never heard of |
 | `object_name`, `stages` | optional. An absent `object_name` is derived from `group_title` with a warning. A `stages` entry that *is* given must carry both `enabled` and `flags` |
@@ -287,8 +346,11 @@ submission, so a bad entry found late would leave the ones before it live.
 The recon submitter additionally reads each entry's `pgs` flags in the preflight:
 `--mvs-densify`/`--mvs-coarsen`/`--mvs-refine` decide how many jobs a
 reconstruction *has*, and `--no-publish` alongside an enabled archive stage would
-transfer a path that does not exist. The GPU allocation is **not** per-entry —
-`--gpu`/`--gpu-partition` come from the command line and cover the whole batch.
+transfer a path that does not exist. The other three read their own stage's
+flags for that second contradiction, applying any command-line
+`--publish`/`--archive` exactly as the submission would. The GPU allocation is
+**not** per-entry — `--gpu`/`--gpu-partition` come from the command line and
+cover the whole batch.
 
 **Exit codes.** Nothing here protects against duplicate submission: a resubmitted
 batch mints fresh job ids and fresh timestamped datasets rather than colliding, so
@@ -360,13 +422,19 @@ an out-of-date `.sif` fails on the login node rather than an hour into a job.
 
 | container | minimum | why |
 |---|---|---|
-| `pgs-recon` | `>=2.0.0-alpha.9` | the staged `--from`/`--to` range, the `pgs-recon.json` manifest, and stage-level `--mvs-decimate`/`--decimate-ratio` |
+| `pgs-recon` | `>=2.0.0-alpha.10` | the staged `--from`/`--to` range, the `pgs-recon.json` manifest, stage-level `--mvs-decimate`/`--decimate-ratio`, and `pgs-localize` |
 | `registration-toolkit` | `>=2.0.0-alpha.3` | `rt_reorder_texture --orientation canonical`, which `finish` passes unconditionally |
 
 2.0.0 is unreleased, so the pin names a prerelease — semver sorts every prerelease
 below the release, and a plain `>=2.0.0` would refuse all of them. Which alpha
 added what, and which failures each older one produces, is in
 [`DECISIONS.md`](DECISIONS.md#container-version-pins).
+
+**`alpha.10` is the bump to be careful about.** Every earlier one fails loudly on
+a flag the container does not have. `alpha.9` still carries a working
+`pgs-calibrate`, so a registration run that resolved it would not fail at all —
+it would quietly take the old sparse path, which produces a pose and passes its
+own validation on every dataset while being wrong on half of them.
 
 Two consequences of the 2.0 work before you reprocess something:
 
@@ -532,3 +600,167 @@ invalidates a stage *before* the job's `--from` is a hard error naming it. Shape
 flags (`--mvs-densify`/`--mvs-coarsen`/`--mvs-refine`) belong on the first job for
 the same reason, and editing `configs/pgs-recon-import-global.txt` mid-chain has
 the same effect. Start over with a new `--name` instead.
+
+## Spectral registration
+
+`pipeline_registration.py` puts the MegaVision E7 into the reconstruction's frame
+and projects the spectral bands onto the mesh. One camera is solved per dataset;
+every band is retextured through it.
+
+### Solving the camera
+
+`pgs-localize` **renders** the IR940 mesh from a predicted pose and matches that
+render against the native 940 band — same band, same viewpoint, same scale. The
+path it replaced matched the spectral RGB composite *blind* against the SfM
+descriptor cloud, which is built from oblique 16/12 mm rig views; descriptors do
+not transfer across that scale and obliquity gap, and the resection that followed
+failed on half the corpus.
+
+It failed **silently**, which is the part to carry forward. Over twelve measured
+datasets the old path produced a pose every time, passed its own validation every
+time, and was wrong six times — 10.5 to 23.1 px against 1.8 to 2.5 px for this
+one, with nothing in between the two clusters. Neither correcting the intrinsics
+(worth 0.5%) nor masking the sample square (0 of 6 rescued) moves those failures;
+rendering before comparing is what moves them.
+
+Three inputs, and the pairing is this pipeline's job rather than the tool's —
+`pgs-localize` knows nothing about modality and will happily match a 940 render
+against an RGB query, producing a worse answer without complaint:
+
+| | |
+|---|---|
+| query | `*MB940IR_*_FN.tif`, the native 940 band. **Not** an `_FE*` enhancement — those are tone-mapped variants |
+| mesh | `*_IR940.obj` from the recon, the same modality as the query |
+| camera | `spectral_camera.txt` in the cluster's `configs_dir`, deployed from this repo's `pipeline/configs/` |
+
+**The camera file is a measured constant of the rig, not a per-dataset solve.**
+`fx = fy = 21700.2` px, from the sample square across twelve datasets and three
+years (stable to 0.004%); the principal point from a corpus fit; `k1` a measured
+null. Its `pose` line is the generic prior that converged on 12/12 from up to
+861 px off — and it is the 4×4 **world-to-camera** matrix, so its translation is
+`t` and not the camera centre. `pgs-localize` logs the centre it derived, which is
+the way to check; misreading one for the other is a proper rigid motion and no
+residual will reveal it.
+
+Supplying a whole camera matters more than the numbers in it. It is what sends
+resection down P3P rather than letting DLT estimate a degenerate intrinsic — with
+neither K nor a prior, DLT has been measured recovering `f = 35954` against a true
+21700 and a standoff of 239.5 cm against a true 153.2, while posting a held-out
+rms of 1.768 px that passes every residual gate.
+
+It is bundled with the code rather than read from the cluster's `configs_dir`
+because it is a property of the rig that the code depends on, so re-measuring it
+is a commit with a diff. Re-measure when the table moves.
+
+### Mesh-only, and what that saves
+
+The run passes `--mesh` and `--camera` and nothing else. `pgs-localize` also has a
+sparse backend, and chaining the two is marginally more accurate — it moved the
+solved pose about 0.15 mm closer to an independent reference on the one dataset
+where both were measured. That is well under the ~150 µm accuracy floor, which is
+set by the reconstruction and its texture rather than by the camera: sweeping `f`
+from 18000 to 26000 moves held-out rms by 0.1 px, while a same-camera control puts
+the matcher itself at 0.345 px against a ~2 px floor.
+
+What it costs is the `mvg` member of `intermediate.tar.gz` — about 2.2 GB of
+`.feat`/`.desc` regions — extracted per dataset. So the extraction step now takes
+the recon manifest and nothing else, which is also why this stage no longer cares
+whether regions survive archiving at all.
+
+### Gates
+
+**Gate on the report, not on the exit status.** A failing gate warns and still
+exits 0, matching `pgs-decimate`'s `budget_exceeded`, so `--report` is the only
+thing that distinguishes a good solve from a bad one. The stage reads it before
+the retextures — all five project a band through this camera — and stops on a
+`fail` row unless `--allow-gate-failure` says otherwise. A `review` row is logged
+and continues; the thresholds sit at roughly 1.5× the worst of twelve datasets, so
+review means unusual rather than broken.
+
+**`--expected-standoff` is not optional, and `unset` is not a pass.** Every other
+gate is computed on the solver's own correspondences, so a self-consistent wrong
+pose sails through all of them: a 180° frame error made during this work posted a
+*bit-identical* held-out rms either way. Standoff is the only row independent of
+the correspondence set, and it is `unset` whenever no expected distance is given —
+which this stage treats as a configuration error in itself rather than a result,
+because it means the check never ran.
+
+The solved standoff is worth trusting for a reason the fit statistics do not
+show: it is rigid to ~0.3 mm across the corpus, while lateral camera position
+floats by 1.7 cm through the planar translation/tilt degeneracy. So a lateral pose
+delta is not a usable anomaly signal and `object_standoff_cm` is — it is recorded
+per dataset under `measurements`, along with the held-out rms, p99, bias, inlier
+count and spread.
+
+`--qa-render` writes the render at the solved pose and a difference against the
+query, both shipped loose beside the alignment diffs. It costs one extra render.
+Keep it: the failure modes above move no residual, and looking is the only thing
+that catches them. On a good solve the difference is dark over the object and
+bright only where the mesh does not reach — the marker board, the label, the tray
+edge.
+
+### Retexturing
+
+One calibration, reused for `*_PSC.tif` and each of the four `*1050IR*_FE*.tif`.
+The calibration records the 940 band as its view, but that is provenance: in
+`--calibration` mode `pgs-retexture` textures from the single image given by `-i`,
+whatever it is named. The bands share a camera because the spectral capture does
+not move between them — the 940 and 1050 frames sit within 0.2 px of each other.
+
+The color band is retextured **twice**, from the same image through the same
+calibration, differing only in what the atlas is written as:
+
+| Mesh | Atlas | Role |
+| --- | --- | --- |
+| `*_CIELAB.obj` | 16bpc CIELab `.tif`, untouched master | the deliverable |
+| `*_sRGB.obj` | 8-bit sRGB `.jpg`, quality 100 | convenience only |
+
+`*_CIELAB.obj` takes **no `--convert-texture`** — its atlas is the spectral
+master as captured, which is what anyone measuring off this mesh needs and the
+only version the others can still be derived from. It is also the one the
+alignment diffs resolve by suffix, so it has to stay a `.tif`.
+
+It is named `_CIELAB` and not `_RGB`, which is what it used to be called: the
+texture is a CIELab TIFF (untagged, so D50), the old name was wrong about the
+colorspace, and it now has to be right because `_sRGB` sits beside it and the two
+differ in exactly that.
+
+`*_sRGB.obj` exists because a 16bpc CIELab TIFF does not open in MeshLab or
+Blender — the master is correct and unreadable to most of the people we hand it
+to. Same geometry, same UVs, readable atlas. It is a convenience and never the
+reference: nothing downstream measures off it.
+
+**`--convert-texture` has no knobs**, so nothing here is tuned. `prepare_8bit_image`
+writes `{stem}.jpg` at a hardcoded `quality=100`, and `project_texture_mesh` copies
+it beside the mesh as `{mesh stem}.jpg` (it renames the texture to the mesh stem
+and preserves the extension — which is also why the CIELab mesh's atlas is
+`*_CIELAB.tif`, the name the alignment diff resolves).
+
+`quality=100` is **not** artifact-free: imageio's JPEG writer still defaults to
+**4:2:0 chroma subsampling**, so the delivered atlas carries full-resolution luma
+and half-resolution chroma in each axis. On these largely achromatic surfaces that
+is invisible, and it is not reachable from the CLI. If it ever needs to be exact,
+the fix is upstream in `pgs_recon/utils/images.py` — pass `subsampling=0` to the
+`imwrite`, or write a lossless format — not anything in this pipeline.
+
+**Web derivatives still come off the CIELab master.**
+[`pipeline_webify.py`](pipeline_webify.py) globs `*_CIELAB.obj` specifically — the
+old `*RGB.obj` would now match `_sRGB.obj` too — so the Lab→sRGB conversion
+happens once, at full depth, rather than being inherited from an already
+quantized atlas.
+
+### The sample square is not a reference
+
+It is bolted to the imaging table, and the printed label is a loose insert in the
+holder — so it sits in a different physical place during the photogrammetry
+capture than during the spectral one. The label in the mesh and the label in the
+spectral frame are different scenes.
+
+This is not a detail. It is the mechanism behind the old path's failures: the
+square carries 12% of the query's features from 5% of the frame, so a blind
+resection anchors on the one object in the image that is not rigid with respect to
+the sample, and the pose is dragged off the papyrus in proportion. **A registration
+that aligns the label is exhibiting the defect, not the fix**, and any metric
+computed on the square measures furniture that moved. Render-and-match is largely
+immune — its correspondences come from a render of the fragment surface, and the
+square's mismatch between the two captures is what RANSAC rejects.

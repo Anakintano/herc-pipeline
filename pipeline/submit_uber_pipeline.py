@@ -31,6 +31,9 @@ import cluster
 # The recon stage table lives with the script that runs it, so the submitter can
 # never size or chain a job whose stage range pipeline_recon.py would not run.
 import pipeline_recon
+# Likewise for the camera file the REG stage resects against: the rule lives with
+# the script that reads it.
+import pipeline_registration
 from common import (Layout, REL_PROCESSED_DIR, PROCESSED_TYPE_PGS,
                     PROCESSED_TYPE_SPEC, PROCESSED_TYPE_REG,
                     PROCESSED_TYPE_WEB,
@@ -43,9 +46,28 @@ from educelab.globus import config as globus_config, login as globus_login
 from hercdb_backend import make_backend, add_backend_args, export_client_env
 from _hercdb_compat import check_hercdb_version
 
-# Dataset-type identifiers understood by both hercdb backends.
+# Dataset-type identifiers understood by both hercdb backends. Spelled once, here,
+# because the two resolve them differently -- the direct backend by DatasetType
+# *value*, the REST server by DatasetType *name* -- so a member whose name and
+# value disagree works through one backend and raises through the other. See
+# hercdb_backend's module docstring.
 PGS_RAW = 'PGSRaw'
 SPECTRAL_RAW = 'SpectralRaw'
+
+# The processed counterparts, consumed by submit_registration_pipeline.py and
+# submit_webify_pipeline.py, which run over published datasets rather than raw
+# scans. A record of any of these types must carry `complete`
+# (common.dataset_is_usable() filters the picker on it, so records without it are
+# invisible) and a data-root-relative `path` -- the `output_path` the producing
+# pipeline recorded, with no Dailies-style re-rooting (see
+# common.raw_dataset_path).
+#
+# `Registered` is the odd spelling: hercdb names the registration *output* type
+# that way, not `RegistrationProcessed`, and the name is what both backends
+# resolve on -- see hercdb_backend's module docstring.
+PGS_PROCESSED = 'PGSProcessed'
+SPECTRAL_PROCESSED = 'SpectralProcessed'
+REGISTRATION_PROCESSED = 'Registered'
 
 # Exit codes for an unattended batch run (see add_headless_args()). There is no
 # duplicate protection anywhere below -- a resubmitted batch mints fresh job ids
@@ -1495,6 +1517,20 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
                                                dry_run)
         rt_c = _resolve_stage_container('registration-toolkit', containers_dir,
                                         dry_run)
+    if run_reg:
+        # The camera file the REG stage reads, checked here for the same reason
+        # and reported the same way: it is deployed to the cluster's configs dir
+        # rather than shipped with the code, and a cluster it was never copied to
+        # would otherwise take the recon and spectral stages first and then fail.
+        problem = pipeline_registration.camera_file_problem(profile)
+        if problem is not None:
+            if dry_run:
+                print_fmt(HTML(f'<ansiyellow>WARNING: {escape(problem)} '
+                               f'(dry run: continuing)</ansiyellow>'))
+            else:
+                print_fmt(HTML(f'<ansired>ERROR: {escape(problem)}</ansired>'))
+                sys.exit(1)
+
     if run_spec:
         spec_an_c = _resolve_stage_container('spectral-analysis',
                                              containers_dir, dry_run)

@@ -14,7 +14,7 @@ the whole working directory in place, and therefore implies `--no-archive`), and
 the passthrough). Tri-state so that unset defers to a loaded config and a
 debugging batch resubmits unchanged.
 
-See README.md's "Spectral-only and recon-only submitters".
+See README.md's "Cut-down submitters".
 """
 import argparse
 import sys
@@ -551,7 +551,8 @@ def main():
                              'loaded config\'s pgs flags recorded). '
                              '--no-publish leaves the whole working directory '
                              'in place for inspection, publishes nothing, and '
-                             'turns the archive transfer off with it.')
+                             'turns the archive transfer off with it. It is not '
+                             'recorded in hercdb either.')
     # Tri-state like --archive/--publish, but it reaches pgs-recon through
     # pipeline_recon.py's passthrough rather than being one of that script's own
     # flags -- see _with_smooth_flag(). Validated here so a bad value is a
@@ -718,7 +719,17 @@ def main():
     # can only be removed by an admin running el-hercdb-pipeline-cleanup.
     record = args.record_pipeline
     if record is None:
-        record = not args.dry_run
+        # --no-publish counts as a dry run for this: the process would be
+        # recorded with an output_path nothing ever writes, and hercdb reports a
+        # processed dataset as complete once its process completes -- so the
+        # phantom is offered by the downstream submitters' pickers and staged by
+        # a transfer that cannot find it. --record-pipeline still forces it.
+        record = not args.dry_run and args.publish is not False
+        if not record and not args.dry_run:
+            print_fmt(HTML('<ansiyellow>--no-publish: nothing is published, so '
+                           'the pipeline is not recorded in hercdb. Pass '
+                           '--record-pipeline to record it anyway.'
+                           '</ansiyellow>'))
 
     # Held by the caller rather than read off run_batch()'s return value: sbatch
     # exits the process when a submission fails, so a partial batch never gets

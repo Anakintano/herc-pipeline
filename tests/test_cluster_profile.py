@@ -292,6 +292,12 @@ def test_a_cluster_chosen_after_import_reaches_the_queued_jobs_paths(tmp_path):
 
     probe = tmp_path / 'probe.py'
     probe.write_text(_IMPORT_ORDER_PROBE)
+    # The reg stage refuses to queue without a deployed camera file, and the
+    # point here is the paths, not the deployment: give the cluster the probe
+    # actually picks one.
+    ecc_configs = tmp_path / 'director_educelabstaff' / 'herc-configs'
+    ecc_configs.mkdir(parents=True, exist_ok=True)
+    (ecc_configs / 'spectral_camera.txt').write_text('fx 21700.2\n')
     # Both profiles' roots land under tmp_path, so the job dirs are writable and
     # the two clusters still differ by the subdirectory each profile names.
     env = {**os.environ, 'EL_CLUSTER': 'lcc',
