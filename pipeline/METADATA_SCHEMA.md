@@ -24,21 +24,63 @@ and operators use it to trace provenance and debug bad results.
 
 ## Schema version
 
-`schema_version` is a semver string. Bump the minor when adding optional fields,
-the major when changing required ones.
+`schema_version` is `major.minor`, and deliberately not semver: a schema has no
+patch component, since a change either moves the shape of the record or is not a
+change to the schema at all. Bump the minor when adding optional fields, the major
+when changing required ones.
 
-Current version is **`"2.0"`**, still unreleased. Because it is an alpha, several
-changes have landed without a bump: the `environment.stages` list replacing
-`slurm_job_id`/`slurm_node` scalars, `compute_seconds`, `parents[].path` becoming
-data-root-relative, `ir940_stretch` being dropped from `pipeline_recon`'s
-`processing_params`, and `filter_cc_area` being added to it. A record without
-`filter_cc_area` was filtered to the single largest component.
+Current version is **`"2.1"`**, still unreleased. It adds `software.pipeline.version`
+and `pipeline_recon`'s `texture_max_size`; a record at `"2.0"` carries neither, and
+was textured into an uncapped atlas.
+
+`"2.0"` was an alpha, so several changes landed in it without a bump: the
+`environment.stages` list replacing `slurm_job_id`/`slurm_node` scalars,
+`compute_seconds`, `parents[].path` becoming data-root-relative, `ir940_stretch`
+being dropped from `pipeline_recon`'s `processing_params`, and `filter_cc_area`
+being added to it. A record without `filter_cc_area` was filtered to the single
+largest component.
+
+## Pipeline version
+
+`software.pipeline.version` (`metadata.PIPELINE_VERSION`) is the version of the
+**pipelines**, not of this schema: one semver string — three components, unlike
+`schema_version` above — shared by every `pipeline_*.py`, moved when a change
+alters what they produce. It is what splits a corpus by output without reading each
+record's git commit, which is exact but says nothing about whether the difference
+matters.
+
+The submitters send the same string to hercdb (`>=0.3.8`), which stores it on the
+Pipeline node — so a submission that failed before writing any dataset still says
+which code queued it. Pipelines recorded before 0.3.8 have no version and read
+back as `null`; they were all `2.0.0`, and nothing backfills them.
+
+| | what moves it |
+|---|---|
+| major | a consumer that reads these datasets has to change. A deliverable renamed or dropped, a layout consumers walk, an `outputs` key they resolve by name |
+| minor | what a pipeline produces changes in a way two datasets can be told apart by: a new default, a new deliverable, a different tool doing the same job |
+| patch | the output is identical. Refactors, logging, job sizing, docs, a fix that only ever prevented a failure |
+
+**In general, a change to any pipeline is a reason to consider a bump**, and the
+question is worth raising on every one — including changes that look like plumbing,
+since job shape and container pins reach the output more often than they look like
+they do.
+
+It is a judgment about the output rather than a rule that follows from the diff,
+so it belongs to whoever is making the change. **If you are an agent working here:
+say which component you think applies and why, and leave the decision to the
+person you are working with.** Bump it in the same commit as the change it
+describes, and add the row below.
+
+| version | |
+|---|---|
+| `2.0.0` | everything before the field existed. A record with no `version` is 2.0.0 |
+| `2.1.0` | the texture atlas capped at 8192 px on both texturing paths, so a mesh whose atlas exceeds it ships as several texture pages |
 
 ## Top level
 
 ```json
 {
-  "schema_version": "2.0",
+  "schema_version": "2.1",
   "dataset_type": "pgs_processed | spectral_processed | registration | web",
   "uuid": "<random UUID v4 generated at job start>",
   "created_at": "<ISO 8601 UTC at job start>",
@@ -108,6 +150,7 @@ automation can parse it.
 {
   "pipeline": {
     "name": "pipeline_recon",
+    "version": "2.1.0",
     "git_commit": "ab896ee...",
     "git_branch": "python-pipeline",
     "git_dirty": false
@@ -123,7 +166,8 @@ automation can parse it.
 }
 ```
 
-`pipeline.name` is the script's filename without extension. Git info is the
+`pipeline.name` is the script's filename without extension and `pipeline.version`
+is the shared pipeline version above. Git info is the
 `acquisition-workflow` repo's; `git_dirty` is `true` when `git status --porcelain`
 is non-empty, and any field may be `null` if the repo is unavailable. `overlay` is
 `null` when none is in use.
@@ -224,6 +268,7 @@ came from defaults.
 | `mvg_marker_size` | sample square ArUco marker size in cm; `null` when `mvg_autoscale` is false |
 | `autoscale_method` | `"sample-square"` or `null` |
 | `mvs_densify`, `mvs_refine`, `mvs_coarsen` | bools. **All three change which pgs-recon stages exist**, and so which stage jobs a staged run queues. `mvs_coarsen` is recorded as *asked for*: without `mvs_refine` there is no coarsen stage whatever it says |
+| `texture_max_size` | texture atlas edge in px, hardcoded `8192` on both texturing paths. Recorded as pgs-recon will act on it, so a passthrough `-- --texture-max-size` shows here — and splits the two atlases, since the IR940 retexture always takes the pipeline's value. `null` when unstated or unparseable |
 | `depth_preview_colormap` | hardcoded, `"viridis"` |
 | `depth_preview_clip_percentiles` | hardcoded `[low, high]` stretched across the colormap. Taken over each depth map's valid pixels, so preview colors are **not** comparable between datasets |
 
@@ -277,10 +322,21 @@ the directory containing `metadata.json`; lists of files are arrays of these.
 
 | `dataset_type` | keys |
 |---|---|
-| `pgs_processed` | `final_mesh` (reordered), `centered_original_mesh`, `ir940_mesh`, `depth_map`, `depth_map_preview`, `intermediate_archive` |
+| `pgs_processed` | `final_mesh` (reordered), `centered_original_mesh`, `ir940_mesh`, each with a `*_sidecars` list beside it, `depth_map`, `depth_map_preview`, `intermediate_archive` |
 | `spectral_processed` | `color_image`, `normalized_images` (list), `enhanced_images` (list). No intermediate archive |
-| `registration` | `spectral_cielab_mesh` (16bpc CIELab master), `spectral_srgb_mesh` (8-bit sRGB convenience copy of the same geometry), `spectral_ir_meshes` (list), `rgb_alignment_diff`, `ir_alignment_diff`, `localize_report`, `localize_qa_render` (list — the render at the solved pose and its difference against the query), `intermediate_archive` |
+| `registration` | `spectral_cielab_mesh` (16bpc CIELab master), `spectral_srgb_mesh` (8-bit sRGB convenience copy of the same geometry), `spectral_ir_meshes` (list), the three `*_sidecars` lists beside them (`spectral_ir_mesh_sidecars` is flat, covering every IR mesh), `rgb_alignment_diff`, `ir_alignment_diff`, `localize_report`, `localize_qa_render` (list — the render at the solved pose and its difference against the query), `intermediate_archive` |
 | `web` | `voyager_package` (list — recursive enumeration of everything in `voyager/`), `web_jpgs` (list of `jpg/*.jpg`), `intermediate_archive` |
+
+**A mesh's `*_sidecars` list is its `.mtl` and every texture the `.mtl` names**,
+in the order the mesh names them. It is a list because `pipeline_recon`'s atlas is
+capped at 8192 px (`texture_max_size`), so a mesh that exceeds it ships as several
+pages — `<stem>.jpg`, `<stem>1.jpg`, … — and the count is a property of the mesh,
+not of the pipeline. `pipeline_registration`'s retextures are projective-UV and so
+are single-atlas, but they are listed the same way: a reader should not have to
+know which path made a mesh to know what its texture is. The files publish whether or not they are listed here; what the
+list adds is their hashes and the count. A reference that does not resolve is left
+out rather than raising, so the list is empty only for a mesh that names no
+material at all.
 
 **`depth_map` is the full-bit-depth float TIFF and is the artifact to measure
 against.** `depth_map_preview` is an 8bpc colormapped RGBA PNG rendered from it by

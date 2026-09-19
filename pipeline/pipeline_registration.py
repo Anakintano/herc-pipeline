@@ -22,7 +22,7 @@ add_cwd_to_path()
 from cluster import load_profile
 from common import (Layout, PROCESSED_TYPE_REG,
                     SLURM_JOB_ID, SLURM_NODE_NAME, UBER_JOB_ID, setup_logging,
-                    require_n, resolve_container, resolve_overlay,
+                    log_container, require_n, resolve_container, resolve_overlay,
                     run_container, step, publish as publish_dataset)
 import metadata as pipeline_meta
 
@@ -110,9 +110,9 @@ REG_BAND_PATTERN = '*MB940IR_*_FN.tif'
 
 # Whether the finished dataset is moved out of the working directory into the
 # processed tree. On for every real run; --no-publish is for inspecting a test
-# registration, where what you want to look at -- the pgs-localize report, the QA
-# renders, the alignment diffs -- sits beside the intermediates that publishing
-# deletes.
+# registration where it was built -- the pgs-localize report, the QA renders and
+# the alignment diffs, loose beside the meshes. It does not hold back the
+# intermediates: those are packed into intermediate.tar.gz either way.
 PUBLISH_DEFAULT = True
 
 _PUBLISH_FLAG_TOKENS = {'--publish': True, '--no-publish': False}
@@ -429,18 +429,8 @@ def main():
     logger.info(f'working directory: {str(working_dir)}')
     logger.info(f'processed directory: {str(processed_dir)}')
     logger.info(f'node: {SLURM_NODE_NAME}, slurm job id: {SLURM_JOB_ID}')
-    # INFO, not DEBUG: the image decides which binaries ran, and reasoning
-    # about a batch of runs means proving the image was constant across them.
-    # The .sif name carries the version, so this line is the difference
-    # between a comparison and a guess. Reading OpenMVS's own `Build date:`
-    # out of the tool output is the workaround, and it only exists for the
-    # stages whose tools print a banner.
-    logger.info(
-        f'pgs-recon: {str(pgs_container)}'
-        f'{f" ({str(pgs_overlay)})" if pgs_overlay is not None else ""}')
-    logger.info(
-        f'registration-toolkit: {str(rt_container)}'
-        f'{f" ({str(rt_overlay)})" if rt_overlay is not None else ""}')
+    log_container(logger, 'pgs-recon', pgs_container, pgs_overlay)
+    log_container(logger, 'registration-toolkit', rt_container, rt_overlay)
 
     # load apptainer
     logger.info('loading apptainer')
@@ -768,13 +758,25 @@ def main():
         else:
             logger.warning(f'pgs-localize QA render not found at {path}; '
                            f'not recorded')
+    # Each mesh's `.mtl` and texture go in beside it. These retextures are
+    # projective-UV, so each is a single atlas at a name derived from the mesh --
+    # but that is a property of this path, not something a reader should have to
+    # know, and the CIELab master's `.tif` is the file anyone measures off.
+    def _sidecars(mesh):
+        return pipeline_meta.file_entries(
+            pipeline_meta.mesh_sidecars(mesh), working_dir)
+
     outputs = {
         'spectral_cielab_mesh': pipeline_meta.file_entry(
             cielab_mesh, working_dir),
+        'spectral_cielab_mesh_sidecars': _sidecars(cielab_mesh),
         'spectral_srgb_mesh': pipeline_meta.file_entry(
             srgb_mesh, working_dir),
+        'spectral_srgb_mesh_sidecars': _sidecars(srgb_mesh),
         'spectral_ir_meshes': pipeline_meta.file_entries(
             spectral_ir_meshes, working_dir),
+        'spectral_ir_mesh_sidecars': [e for m in spectral_ir_meshes
+                                      for e in _sidecars(m)],
         'rgb_alignment_diff': pipeline_meta.file_entry(
             rgb_diff, working_dir),
         'ir_alignment_diff': pipeline_meta.file_entry(
@@ -791,7 +793,7 @@ def main():
     # Copy to the processed directory, then drop the working directory.
     # --no-publish stops here instead: the dataset is finished either way -- the
     # metadata record was closed above -- it just isn't anywhere anything else
-    # can read, which is the point when you want the intermediates.
+    # can read, which is the point when you want to look it over in place.
     if args.publish:
         publish_dataset(working_dir, processed_dir, logger)
     else:

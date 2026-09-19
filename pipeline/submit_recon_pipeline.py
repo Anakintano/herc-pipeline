@@ -246,7 +246,7 @@ def _pgs_stage_problems(cfgs, archive=None, publish=None):
 def queue_pipeline(pipeline_name, pgs, group_title, item_title,
                    object_name=None, use_gpu=True, archive=None, publish=None,
                    smooth=None, dry_run=False, cpu_partition=None,
-                   gpu_partition=None, artifact_uuid=None, record=True,
+                   gpu_partition=None, artifact_uuid=None, record=None,
                    layout=None, **kwargs):
     # Shadows the imported object_name() for this function's body, which needs
     # the config value rather than the tray helper. Backstop gate: see the same
@@ -356,8 +356,8 @@ def queue_pipeline(pipeline_name, pgs, group_title, item_title,
     # so reaching here means a batch file asking for both -- name it rather than
     # dropping a stage the file asked for, or queueing a transfer that cannot
     # work.
-    if run_pgs and run_archive and \
-            not pipeline_recon.publishes(config['stages']['pgs']['flags']):
+    publishing = pipeline_recon.publishes(config['stages']['pgs']['flags'])
+    if run_pgs and run_archive and not publishing:
         print_fmt(HTML(
             '<ansired>ERROR: the pgs stage flags say --no-publish, so no '
             'dataset will be written to the processed tree, but the archive '
@@ -489,6 +489,17 @@ def queue_pipeline(pipeline_name, pgs, group_title, item_title,
 
     if not dry_run:
         id_log.close()
+
+    # Record in hercdb? None takes the run's default: off under --dry-run, and
+    # off when nothing publishes -- hercdb would call a process complete at an
+    # output_path nothing writes. Only the resolved stage flags know the second.
+    if record is None:
+        record = not dry_run and publishing
+        if not record and not dry_run:
+            print_fmt(HTML('<ansiyellow>--no-publish: nothing is published, so '
+                           'the pipeline is not recorded in hercdb. Pass '
+                           '--record-pipeline to record it anyway.'
+                           '</ansiyellow>'))
 
     # Record the submitted pipeline + its one process in hercdb. Off by default
     # under --dry-run (see main()), but callers can opt in to verify the write
@@ -713,23 +724,12 @@ def main():
         layout.log_dir.mkdir(parents=True, exist_ok=True)
         layout.shared_dir.mkdir(parents=True, exist_ok=True)
 
-    # Whether to record in hercdb. Unset (None) means "use the default for this
-    # kind of run": on for a real submission, off for a dry run -- a dry run
-    # should have no side effects, and records written with placeholder slurm ids
-    # can only be removed by an admin running el-hercdb-pipeline-cleanup.
+    # Whether recording is on at all, for the unattended closing summary. The
+    # per-pipeline call is queue_pipeline()'s -- only it has the resolved stage
+    # flags -- and uber.record_expected_tally() reports what it decided.
     record = args.record_pipeline
     if record is None:
-        # --no-publish counts as a dry run for this: the process would be
-        # recorded with an output_path nothing ever writes, and hercdb reports a
-        # processed dataset as complete once its process completes -- so the
-        # phantom is offered by the downstream submitters' pickers and staged by
-        # a transfer that cannot find it. --record-pipeline still forces it.
-        record = not args.dry_run and args.publish is not False
-        if not record and not args.dry_run:
-            print_fmt(HTML('<ansiyellow>--no-publish: nothing is published, so '
-                           'the pipeline is not recorded in hercdb. Pass '
-                           '--record-pipeline to record it anyway.'
-                           '</ansiyellow>'))
+        record = not args.dry_run
 
     # Held by the caller rather than read off run_batch()'s return value: sbatch
     # exits the process when a submission fails, so a partial batch never gets
@@ -748,7 +748,7 @@ def main():
                                      dry_run=args.dry_run,
                                      cpu_partition=args.cpu_partition,
                                      gpu_partition=args.gpu_partition,
-                                     record=record,
+                                     record=args.record_pipeline,
                                      layout=layout),
             shared_dir=layout.shared_dir,
             list_pipeline_ids=args.list_pipeline_ids,

@@ -113,7 +113,6 @@ def queue(tmp_path, monkeypatch):
             cpu_partition='cpu-part',
             artifact_uuid='artifact-uuid',
             dry_run=False,
-            record=True,
         )
         kwargs.update(overrides)
         _pid, config = registration.queue_pipeline(**kwargs)
@@ -284,6 +283,24 @@ def test_one_reg_process_is_recorded_with_the_paths_hercdb_gave_us(queue):
 def test_nothing_is_recorded_when_recording_is_off(queue):
     _fake, _config, recorded = queue(record=False)
     assert recorded == []
+
+
+def test_a_reloaded_no_publish_config_is_not_recorded(queue):
+    # --no-publish lives on in the saved config's stage flags, where
+    # args.publish no longer sees it. Recording the run would name an
+    # output_path the job never writes, which hercdb reports as complete.
+    _fake, _config, recorded = queue(
+        stages={'reg': {'enabled': True, 'flags': ['--no-publish']},
+                'archive': {'enabled': False, 'flags': []}})
+    assert recorded == []
+
+
+def test_record_pipeline_still_forces_a_no_publish_run(queue):
+    _fake, _config, recorded = queue(
+        record=True,
+        stages={'reg': {'enabled': True, 'flags': ['--no-publish']},
+                'archive': {'enabled': False, 'flags': []}})
+    assert len(recorded) == 1
 
 
 # --------------------------------------------------------------------------

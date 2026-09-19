@@ -113,19 +113,24 @@ class FakeBackend:
 
     Shared so the two submitter suites agree about that signature -- it is a
     hercdb-backend contract, and a change to it must break both at once rather
-    than leaving one suite testing against a shape nothing implements.
+    than leaving one suite testing against a shape nothing implements. `version`
+    is keyword-only in practice and defaults to None so a caller predating it
+    still matches, which is exactly how hercdb>=0.3.8 takes it.
     """
 
     def __init__(self, ok=True):
         self.ok = ok
         self.pipelines = []
+        self.pipeline_versions = []
         self.processes = []
 
     def check(self):
         return True
 
-    def initialize_pipeline(self, uber_job_id, artifact_uuid, start_iso):
+    def initialize_pipeline(self, uber_job_id, artifact_uuid, start_iso,
+                            version=None):
         self.pipelines.append(uber_job_id)
+        self.pipeline_versions.append(version)
         return uber_job_id if self.ok else None
 
     def initialize_process(self, uber_job_id, proc_type, inputs, output,

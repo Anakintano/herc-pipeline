@@ -21,8 +21,9 @@ add_cwd_to_path()
 from cluster import load_profile
 from common import (Layout, PROCESSED_TYPE_SPEC,
                     SLURM_JOB_ID, SLURM_NODE_NAME, UBER_JOB_ID,
-                    setup_logging, resolve_container, resolve_overlay,
-                    run_container, step, publish as publish_dataset)
+                    setup_logging, log_container, resolve_container,
+                    resolve_overlay, run_container, step,
+                    publish as publish_dataset)
 import metadata as pipeline_meta
 
 # The cluster this job is running on, resolved from $EL_CLUSTER -- which the
@@ -160,9 +161,7 @@ def main():
     logger.info(f'working directory: {str(working_dir)}')
     logger.info(f'processed directory: {str(processed_dir)}')
     logger.info(f'node: {SLURM_NODE_NAME}, slurm job id: {SLURM_JOB_ID}')
-    logger.debug(
-        f'spectral-analysis: {str(spec_container)}'
-        f'{f" ({str(spec_overlay)})" if spec_overlay is not None else ""}')
+    log_container(logger, 'spectral-analysis', spec_container, spec_overlay)
 
     # Initialize dataset metadata in the working directory.
     working_dir.mkdir(parents=True, exist_ok=True)

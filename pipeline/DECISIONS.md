@@ -15,6 +15,7 @@ something.
   - [Choosing the 0.1 cm budget](#choosing-the-01-cm-budget)
   - [Why decimate runs before ground-plane removal](#why-decimate-runs-before-ground-plane-removal)
   - [Why decimate shares the finish job](#why-decimate-shares-the-finish-job)
+- [Texture budget](#texture-budget)
 - [Cheirality gate](#cheirality-gate)
 - [Cluster resolution](#cluster-resolution)
 - [Ground removal](#ground-removal)
@@ -463,6 +464,43 @@ as a whole is 34m–53m against 1h21m–1h28m.
 > Until alpha.9 there was also no `--mvs-decimate` switch and a budget *was* the
 > enable flag, so zeroing every budget was the only way out. A zero
 > `--decimate-max-error` now means only "no deviation check".
+
+## Texture budget
+
+`TEXTURE_MAX_SIZE = 8192`, stated as `--texture-max-size` on pgs-recon and
+`--max-texture-size` on the IR940 retexture. pgs-recon defaults both to `0`
+(unbounded); on this capture that is a single 16384-square atlas.
+
+**The cap is a delivery decision, not a quality one.** OpenMVS `TextureMesh`
+answers a mesh whose atlas overruns the limit by building a **multi-chart** atlas —
+several pages at the cap — rather than by resampling the surface into one smaller
+page. What changes is how the same texels are packaged: an 8192 ceiling is what
+downstream web delivery (WebGL) can be relied on to take, and a single oversized
+texture is the thing it cannot.
+
+**What it costs the pipeline is file count, in the recon stage.** A textured mesh
+is now an OBJ, an `.mtl`, and an unspecified number of images named `<stem>.jpg`,
+`<stem>1.jpg`, … (pgs-recon's `wavefront.duplicate_mtllib`, and `CopyTextures` in
+`sfm_orient` for the centered mesh, which agree on that convention). Consequences
+worth holding on to:
+
+- Publication was already safe: the working directory is rsynced whole, so pages
+  ship without being named. The dataset record was not, so each published mesh now
+  carries a `<mesh>_sidecars` list — its `.mtl` and every page, hashed.
+- **Nothing may reach for `<stem>.jpg` as the texture of a mesh.** That assumption
+  was correct for every dataset before this and is wrong after it.
+- `rt_reorder_texture` accepts a multi-chart mesh (`-i` is documented as taking
+  exactly that) and writes a single ordered image, so `*_final.obj` stays one page.
+  The multi-page meshes are `*_centered.obj` and `*_IR940.obj`.
+- No container pin moves. `--texture-max-size` and `--max-texture-size` both
+  predate the `alpha.10` pin, so every container this pipeline already accepts
+  takes them.
+
+The one figure in the repo that bears on the resolution is in
+`spectral-selfcal-workplan.md`: the uncapped IR940 atlas allocates 40.3 µm/texel
+against a 39.9 µm/px rig GSD, at 33.6% utilization. **That is about the atlas, not
+about the cap** — the pages hold the same texels — but it is the number to
+re-measure if the split ever turns out to cost utilization.
 
 ## Cheirality gate
 

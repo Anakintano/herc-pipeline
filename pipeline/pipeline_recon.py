@@ -32,7 +32,7 @@ slurm.add_cwd_to_path()
 from cluster import load_profile
 from common import (Layout, PROCESSED_TYPE_PGS,
                     SLURM_JOB_ID, SLURM_NODE_NAME, UBER_JOB_ID,
-                    PEAK_RSS, setup_logging, log_gpu_context,
+                    PEAK_RSS, setup_logging, log_container, log_gpu_context,
                     resolve_container, resolve_overlay, run_container,
                     rss_str, step, publish as publish_dataset)
 import metadata as pipeline_meta
@@ -260,6 +260,16 @@ class ReconStage(NamedTuple):
 # Emitted before the passthrough, so `-- --mvs-smooth 2` still wins: pgs-recon
 # takes the last of a repeated option.
 MVS_SMOOTH_DEFAULT = 0
+
+# The texture atlas edge, stated on both texturing paths -- pgs-recon's `texture`
+# stage (`--texture-max-size`) and the IR940 retexture (`--max-texture-size`).
+# Both default to 0, unbounded, which this capture takes to one 16384-square
+# atlas; over the cap OpenMVS splits the same texels across several pages
+# instead, which is what web delivery can take (see DECISIONS.md). A textured
+# mesh is therefore an OBJ plus *n* images -- see `metadata.mesh_sidecars`.
+#
+# Emitted before the passthrough, so `-- --texture-max-size 0` undoes it.
+TEXTURE_MAX_SIZE = 8192
 
 # `--decimate-max-error`, the deviation budget the `decimate` stage is measured
 # against: the largest distance any point of either surface ends up from the
@@ -1122,6 +1132,7 @@ def build_job(args) -> ReconJob:
     recon_args.append('--mvs-decimate' if mvs_decimate
                       else '--no-mvs-decimate')
     recon_args.extend(('--mvs-smooth', str(MVS_SMOOTH_DEFAULT)))
+    recon_args.extend(('--texture-max-size', str(TEXTURE_MAX_SIZE)))
     # Every decimate argument on every stage job, for the same reason as the
     # shape flags above: an argument a job leaves out is inherited from the
     # manifest's `effective_args`, so omitting one would let whichever job ran
@@ -1197,20 +1208,20 @@ def _log_decimate_budgets(args, mvs_decimate: bool, max_error: float,
             f'{DECIMATE_FACES_FLAG}, to decimate anyway.')
 
 
-def effective_mvs_smooth(recon_args: Sequence[str]) -> Optional[int]:
-    """The `--mvs-smooth` pgs-recon will act on, given the args we built.
+def effective_int_arg(recon_args: Sequence[str], flag: str) -> Optional[int]:
+    """The value of `flag` pgs-recon will act on, given the args we built.
 
-    The last one wins, which is how the passthrough overrides `MVS_SMOOTH_DEFAULT`,
+    The last one wins, which is how the passthrough overrides a default of ours,
     so the value a dataset was reconstructed with is the *last* occurrence, not
-    ours. Recording it means `processing_params` names the setting rather than
-    leaving it to be recovered from `invocation_argv`.
+    the one we emitted. Recording it means `processing_params` names the setting
+    rather than leaving it to be recovered from `invocation_argv`.
 
     None if the flag is absent or non-integer: a record of our intent, not a
     validator.
     """
     found = None
     for i, token in enumerate(recon_args[:-1]):
-        if token == '--mvs-smooth':
+        if token == flag:
             try:
                 found = int(recon_args[i + 1])
             except (TypeError, ValueError):
@@ -1906,7 +1917,11 @@ def build_initial_metadata(job: ReconJob, stage: Optional[str]):
         # As asked for, not as it took effect: without mvs_refine there is no
         # coarsen stage whatever this says (see build_job).
         'mvs_coarsen': args.mvs_coarsen,
-        'mvs_smooth': effective_mvs_smooth(job.recon_args),
+        'mvs_smooth': effective_int_arg(job.recon_args, '--mvs-smooth'),
+        # pgs-recon's, which the passthrough can override. The IR940 retexture
+        # is always TEXTURE_MAX_SIZE, so an override splits the two atlases.
+        'texture_max_size': effective_int_arg(job.recon_args,
+                                              '--texture-max-size'),
         # As resolved, not as passed: `mvs_decimate` is False on an unscaled
         # run that stated no budget even though --mvs-decimate defaults on,
         # and a 0 budget means that bound was not in effect. What decimation
@@ -2221,6 +2236,7 @@ def stage_finish(job: ReconJob, stage: ReconStage, first: str, last: str,
                     '--sfm-transform', str(center_tfm),
                     '-o', str(ir940_mesh),
                     '--empty-color', '0',
+                    '--max-texture-size', str(TEXTURE_MAX_SIZE),
                 ])
             _mark_done(job, ir940_mesh)
 
@@ -2292,13 +2308,23 @@ def stage_finish(job: ReconJob, stage: ReconStage, first: str, last: str,
         logger.info('outputs already hashed by an earlier attempt')
         outputs = metadata.get('outputs') or {}
     else:
+        # Each mesh's `.mtl` and texture pages go in beside it. They publish
+        # either way (the copy is a whole directory), but a capped atlas can
+        # split across several pages, so the record names them rather than
+        # leaving the count to be guessed from the mesh's stem.
         outputs = {
             'final_mesh': pipeline_meta.file_entry(
                 reordered_mesh, working_dir),
+            'final_mesh_sidecars': pipeline_meta.file_entries(
+                pipeline_meta.mesh_sidecars(reordered_mesh), working_dir),
             'centered_original_mesh': pipeline_meta.file_entry(
                 centered_mesh, working_dir),
+            'centered_original_mesh_sidecars': pipeline_meta.file_entries(
+                pipeline_meta.mesh_sidecars(centered_mesh), working_dir),
             'ir940_mesh': pipeline_meta.file_entry(
                 ir940_mesh, working_dir),
+            'ir940_mesh_sidecars': pipeline_meta.file_entries(
+                pipeline_meta.mesh_sidecars(ir940_mesh), working_dir),
             'depth_map': pipeline_meta.file_entry(
                 depth_map, working_dir),
             'depth_map_preview': pipeline_meta.file_entry(
@@ -2388,18 +2414,9 @@ def main(args=None):
     logger.info(f'working directory: {str(job.working_dir)}')
     logger.info(f'processed directory: {str(job.processed_dir)}')
     logger.info(f'node: {SLURM_NODE_NAME}, slurm job id: {SLURM_JOB_ID}')
-    # INFO, not DEBUG: the image decides which binaries ran, and reasoning
-    # about a batch of runs means proving the image was constant across them.
-    # The .sif name carries the version, so this line is the difference
-    # between a comparison and a guess. Reading OpenMVS's own `Build date:`
-    # out of the tool output is the workaround, and it only exists for the
-    # stages whose tools print a banner.
-    logger.info(
-        f'pgs-recon: {str(job.pgs_container)}'
-        f'{f" ({str(job.pgs_overlay)})" if job.pgs_overlay is not None else ""}')
-    logger.info(
-        f'registration-toolkit: {str(job.rt_container)}'
-        f'{f" ({str(job.rt_overlay)})" if job.rt_overlay is not None else ""}')
+    log_container(logger, 'pgs-recon', job.pgs_container, job.pgs_overlay)
+    log_container(logger, 'registration-toolkit', job.rt_container,
+                  job.rt_overlay)
 
     # load apptainer
     logger.info('loading apptainer')

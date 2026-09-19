@@ -23,7 +23,7 @@ add_cwd_to_path()
 from cluster import load_profile
 from common import (Layout, PROCESSED_TYPE_WEB,
                     SLURM_JOB_ID, SLURM_NODE_NAME, UBER_JOB_ID, setup_logging,
-                    require_n, resolve_container, resolve_overlay,
+                    log_container, require_n, resolve_container, resolve_overlay,
                     run_container, step, publish as publish_dataset)
 from pipeline_spectral import ENHANCEMENT_PASSES
 import metadata as pipeline_meta
@@ -93,6 +93,43 @@ def publishes(flags: Sequence[str] = ()) -> bool:
         if token in _PUBLISH_FLAG_TOKENS:
             publish = _PUBLISH_FLAG_TOKENS[token]
     return publish
+
+
+# The '_webify_<timestamp>' the submitter appends to the pipeline name when it
+# builds the job name (submit_webify_pipeline.queue_pipeline).
+_JOB_NAME_SUFFIX = re.compile(r'_webify_\d{8}_\d{6}$')
+
+# The '_<stage>_<timestamp>' every submitter appends when it names a dataset
+# directory (submit_uber_pipeline.py: '{pipeline_name}_{suffix}_{ts}').
+_DATASET_SUFFIX = re.compile(r'_[A-Za-z0-9]+_\d{8}_\d{6}$')
+
+
+def pipeline_name_from_dataset(dataset_name: str) -> str:
+    """The pipeline name a parent dataset directory was built from.
+
+    'PHerc0010Cr01_reg_20240103_000000' -> 'PHerc0010Cr01'. Splitting on the
+    first underscore instead truncated the names that legitimately carry one
+    ('PHercParis_2Cr01' -> 'PHercParis'), which published the run beside its
+    parent rather than under the same object. A name in some other shape is
+    handed back whole, since there is no suffix to be sure of dropping.
+    """
+    return _DATASET_SUFFIX.sub('', dataset_name)
+
+
+def object_id_from_job_name(job_name: str) -> str:
+    """The preppy object id for a run publishing under `job_name`.
+
+    Taken from the dataset name rather than the display titles so the id carries
+    the submitter's zero padding: 'PHerc0010Cr01', not the 'PHerc10Cr1' that
+    'P.Herc. 10' + 'Cr. 1' reduces to. The titles are operator-editable and
+    unpadded by design, and an id built from them drifted from the directory the
+    dataset sits in.
+
+    Underscores survive, since a pipeline name legitimately carries them
+    ('PHercParis_2', 'PHerc0021Cr1_Fackelmann'); anything else a freeform --name
+    might hold does not.
+    """
+    return re.sub(r'[^A-Za-z0-9_]', '', _JOB_NAME_SUFFIX.sub('', job_name))
 
 
 def _build_format_args(jpg_dir: Path):
@@ -176,8 +213,9 @@ def main():
     if args.name is not None:
         job_name = args.name
     else:
-        dir_name = reg_dir.name.partition('_')[0]
+        dir_name = pipeline_name_from_dataset(reg_dir.name)
         job_name = f'{dir_name}_webify_{job_start.strftime("%Y%m%d_%H%M%S")}'
+    object_id = object_id_from_job_name(job_name)
     working_dir = args.working_root / job_name
     processed_dir = args.processed_root / job_name
     voyager_dir = working_dir / 'voyager'
@@ -190,6 +228,7 @@ def main():
     prep_overlay = resolve_overlay(prep_container, args.overlay_root)
 
     # report job info
+    logger.info(f'object id: {object_id}')
     logger.info(f'job name: {job_name}'
                 f'{f" ({UBER_JOB_ID})" if UBER_JOB_ID is not None else ""}')
     logger.info(f'spectral dataset directory: {str(spec_dir)}')
@@ -198,9 +237,7 @@ def main():
     logger.info(f'working directory: {str(working_dir)}')
     logger.info(f'processed directory: {str(processed_dir)}')
     logger.info(f'node: {SLURM_NODE_NAME}, slurm job id: {SLURM_JOB_ID}')
-    logger.debug(
-        f'preppy: {str(prep_container)}'
-        f'{f" ({str(prep_overlay)})" if prep_overlay is not None else ""}')
+    log_container(logger, 'preppy', prep_container, prep_overlay)
 
     # load apptainer
     logger.info('loading apptainer')
@@ -236,6 +273,7 @@ def main():
     processing_params = {
         'group_title': args.group_title,
         'item_title': args.item_title,
+        'object_id': object_id,
         'skip_uuid_mismatch': args.skip_uuid_mismatch,
         'image_resolutions': list(IMAGE_RESOLUTIONS),
         'image_quality': IMAGE_QUALITY,
@@ -304,9 +342,9 @@ def main():
         # toggles between them with the camera fixed. Color is the default
         # variant, and keeps the 'rgb' suffix/label it has always had: that is
         # what it is by the time preppy has encoded it, and the published
-        # variant names are a stable web contract.
-        object_id = re.sub(r'[^A-Za-z0-9]', '',
-                           f'{args.group_title}{args.item_title}')
+        # variant names are a stable web contract. The id/prefix those names are
+        # built on comes from the dataset name, not the display titles -- see
+        # object_id_from_job_name.
         variants = [
             {
                 'suffix': 'rgb',

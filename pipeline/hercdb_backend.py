@@ -127,8 +127,9 @@ class DirectBackend:
         raw = self._db.fuzzy_find_node(name, label="PHerc", limit=limit)
         return [{'displayName': r['displayName'], 'score': r['score']} for r in raw]
 
-    def initialize_pipeline(self, pipeline_id, artifact_uuid, datetime):
-        return self._db.initialize_pipeline(pipeline_id, artifact_uuid, datetime)
+    def initialize_pipeline(self, pipeline_id, artifact_uuid, datetime, version=None):
+        return self._db.initialize_pipeline(pipeline_id, artifact_uuid, datetime,
+                                            version=version)
 
     def initialize_process(self, pipeline_id, proc_type, input_dataset_paths,
                            output_dataset_path, slurm_id, start_datetime):
@@ -188,10 +189,13 @@ class ClientBackend:
         raw = self._client.resolve(name, label="PHerc", limit=limit)
         return [{'displayName': r['displayName'], 'score': r['score']} for r in raw]
 
-    def initialize_pipeline(self, pipeline_id, artifact_uuid, datetime):
-        # artifact_uuid not found -> None
+    def initialize_pipeline(self, pipeline_id, artifact_uuid, datetime, version=None):
+        # artifact_uuid not found -> None. A malformed version is a 422 and is
+        # deliberately not mapped: it means the caller sent a bad version, not
+        # that something was missing.
         return _not_found_as_none(
-            self._client.initialize_pipeline, pipeline_id, artifact_uuid, datetime)
+            self._client.initialize_pipeline, pipeline_id, artifact_uuid, datetime,
+            version=version)
 
     def initialize_process(self, pipeline_id, proc_type, input_dataset_paths,
                            output_dataset_path, slurm_id, start_datetime):

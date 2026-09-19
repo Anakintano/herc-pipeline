@@ -112,21 +112,21 @@ submitting, because Globus creates only the leaf of a recursive transfer.
 ## hercdb
 
 The submit scripts look up samples/datasets and record the pipelines they submit.
-Requires `educelab-hercdb>=0.3.5,<0.4`; `_hercdb_compat.py` enforces that at
+Requires `educelab-hercdb>=0.3.8,<0.4`; `_hercdb_compat.py` enforces that at
 startup. With the default `client` backend the serving host must also be on
-`v0.3.5` — the local pin governs only `direct`, and **nothing checks the server's
+`v0.3.8` — the local pin governs only `direct`, and **nothing checks the server's
 version**, so a stale serving host fails quietly rather than at startup.
 
-The floor is 0.3.5 for the registration and webify submitters' sake, in two
+The floor was 0.3.5 for the registration and webify submitters' sake, in two
 steps. 0.3.4 exposes pipeline outputs as dataset types (`PGSProcessed`,
 `SpectralProcessed`, `Registered`, `WebProcessed`) and gives them the `complete`
 flag `common.dataset_is_usable()` gates on; without both, their pickers find
 nothing. 0.3.5 then records a REG or WEB process whose inputs came from an
 earlier pipeline — which is *every* run of either, since each mints a fresh
 `uber_job_id` with one stage in it. Before it, those pipelines queued fine but
-hercdb recorded nothing, and a headless batch exited `1` on a clean run. The
-other tools work against anything `>=0.3.0`; the floor is shared because the
-version guard is.
+hercdb recorded nothing, and a headless batch exited `1` on a clean run. 0.3.8
+takes the pipeline `version` described below. The other tools work against
+anything `>=0.3.0`; the floor is shared because the version guard is.
 
 ### Backend
 
@@ -150,7 +150,15 @@ version guard is.
 ### Recording and status
 
 On submission the pipeline and its processes are recorded, keyed by the run's
-`uber_job_id`. `--no-record-pipeline` skips it; `--dry-run` implies that, so a dry
+`uber_job_id`. The Pipeline node also carries `metadata.PIPELINE_VERSION` — the
+same semver the stages write into each dataset's `software.pipeline.version`, so a
+submission that never produced a dataset still says which code queued it. hercdb
+validates the format at the REST boundary and a malformed one is a `422`, which
+`_record_pipeline()` reports as a warning like any other recording failure.
+Pipelines recorded before 0.3.8 have no version and read back as `null`; they were
+all `2.0.0`, and nothing backfills them.
+
+`--no-record-pipeline` skips recording; `--dry-run` implies that, so a dry
 run has no side effects. `--dry-run --record-pipeline` exercises the write path
 with placeholder slurm ids — a DB admin removes those with
 `el-hercdb-pipeline-cleanup <uber_job_id>`.
@@ -251,11 +259,12 @@ them. Webify-only takes a third such input — the registration result, on top o
 the PGS and spectral datasets — since its three mesh sources live in different
 published datasets.
 
-*They need `educelab-hercdb>=0.3.5`.* Before 0.3.4 pipeline outputs are written
-as nodes but cannot be read back, so there is nothing for the picker to list;
-before 0.3.5 the run records nothing once submitted. The startup guard covers the
-`direct` backend; with `client` the **serving host** must be on 0.3.5 too, and
-nothing verifies that — the picker asks for a `dataset_type` the server rejects.
+*They are why the hercdb floor is what it is.* Before 0.3.4 pipeline outputs are
+written as nodes but cannot be read back, so there is nothing for the picker to
+list; before 0.3.5 the run records nothing once submitted. The startup guard covers
+the `direct` backend; with `client` the **serving host** must meet the floor too,
+and nothing verifies that — the picker asks for a `dataset_type` the server
+rejects.
 
 *No raw-path shim.* A processed dataset's `path` is data-root-relative as hercdb
 holds it — it is the `output_path` the producing pipeline recorded — so
@@ -492,6 +501,34 @@ failure, but also what too tight a budget looks like) and
 Why the search was abandoned, why `0.3`, why `0.1` cm, why decimation runs before
 ground-plane removal and why it shares the `finish` job are all in
 [`DECISIONS.md`](DECISIONS.md#mesh-budgets).
+
+### Texture budget
+
+**The atlas edge is capped at 8192 px** (`TEXTURE_MAX_SIZE`), on both paths that
+texture a mesh: `texture`'s `--texture-max-size` and the IR940 retexture's
+`--max-texture-size`. pgs-recon leaves both at `0`, unbounded, which this capture
+takes to a single 16384-square atlas.
+
+**The cap does not cost texels; it splits them.** OpenMVS `TextureMesh` answers a
+mesh that overruns the limit with a *multi-chart* atlas — several pages at the cap
+rather than one page above it — which is what makes the meshes practical to deliver
+downstream (WebGL, where one oversized texture is the thing clients refuse). One
+constant covers both paths because the two atlases are of the same mesh.
+
+**So a textured mesh is an OBJ plus an unknown number of images.** They are named
+`<stem>.jpg`, `<stem>1.jpg`, … (pgs-recon's own convention, in `wavefront.py` and
+`sfm_orient`), they all sit beside the mesh in the dataset root, and the dataset
+record lists each mesh's `.mtl` and pages under `<mesh>_sidecars`. Nothing in this
+pipeline may reach for `<stem>.jpg` as *the* texture. `rt_reorder_texture` takes a
+multi-chart mesh as input and writes a single ordered image, so `*_final.obj` is
+one page whatever the others do.
+
+`-- --texture-max-size 0` restores pgs-recon's own default for the recon side only,
+leaving an uncapped colour atlas against a capped IR940 one. `texture_max_size` in
+the dataset record is the value pgs-recon acted on, so a run that did this says so.
+
+Why the cap is 8192, and what it implies for packaging, is in
+[`DECISIONS.md`](DECISIONS.md#texture-budget).
 
 ### Ground removal and component filtering
 

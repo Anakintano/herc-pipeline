@@ -84,7 +84,6 @@ def queue(tmp_path, monkeypatch):
             cpu_partition='cpu-part',
             artifact_uuid='artifact-uuid',
             dry_run=False,
-            record=True,
         )
         kwargs.update(overrides)
         _pid, config = webify.queue_pipeline(**kwargs)
@@ -253,6 +252,24 @@ def test_one_web_process_is_recorded_against_the_registration_dataset(queue):
 def test_nothing_is_recorded_when_recording_is_off(queue):
     _fake, _config, recorded = queue(record=False)
     assert recorded == []
+
+
+def test_a_reloaded_no_publish_config_is_not_recorded(queue):
+    # --no-publish lives on in the saved config's stage flags, where
+    # args.publish no longer sees it. Recording the run would name an
+    # output_path the job never writes, which hercdb reports as complete.
+    _fake, _config, recorded = queue(
+        stages={'webify': {'enabled': True, 'flags': ['--no-publish']},
+                'archive': {'enabled': False, 'flags': []}})
+    assert recorded == []
+
+
+def test_record_pipeline_still_forces_a_no_publish_run(queue):
+    _fake, _config, recorded = queue(
+        record=True,
+        stages={'webify': {'enabled': True, 'flags': ['--no-publish']},
+                'archive': {'enabled': False, 'flags': []}})
+    assert len(recorded) == 1
 
 
 # --------------------------------------------------------------------------
@@ -576,3 +593,82 @@ def test_the_command_line_no_publish_condemns_an_otherwise_fine_entry():
 
 def test_an_entry_with_no_stages_block_is_read_as_publishing():
     assert webify._webify_stage_problems([cfg()]) == []
+
+
+# --- the preppy object id ---------------------------------------------------
+#
+# The id/prefix handed to preppy names every published web asset. It used to be
+# the display titles with punctuation stripped, which dropped the submitter's
+# zero padding: 'P.Herc. 10' + 'Cr. 1' -> 'PHerc10Cr1' under a dataset named
+# PHerc0010Cr01. These pin it to the dataset name instead.
+
+def test_the_object_id_keeps_the_dataset_names_zero_padding():
+    assert pipeline_webify.object_id_from_job_name(
+        'PHerc0010Cr01_webify_20260918_180544') == 'PHerc0010Cr01'
+
+
+def test_the_object_id_keeps_an_underscore_from_a_named_pherc():
+    # 'Paris 2' and 'Cr. 1, Fackelmann.' both survive sanitize_name() with an
+    # underscore, so the id must not treat one as punctuation to strip.
+    assert pipeline_webify.object_id_from_job_name(
+        'PHercParis_2Cr01_webify_20260918_180544') == 'PHercParis_2Cr01'
+    assert pipeline_webify.object_id_from_job_name(
+        'PHerc0021Cr1_Fackelmann_webify_20260918_180544'
+    ) == 'PHerc0021Cr1_Fackelmann'
+
+
+def test_the_object_id_strips_only_the_jobs_own_suffix():
+    # A '_webify_' earlier in the name isn't the suffix; only a trailing one
+    # followed by the timestamp the submitter stamps is.
+    assert pipeline_webify.object_id_from_job_name(
+        'PHerc0037_webify_test_webify_20260918_180544'
+    ) == 'PHerc0037_webify_test'
+    # No timestamp to strip: a freeform --name serves as the id itself.
+    assert pipeline_webify.object_id_from_job_name('scratch run!') == 'scratchrun'
+
+
+def test_the_object_id_matches_the_name_the_submitter_passes(queue):
+    # The two must agree: queue_pipeline() builds the --name the stage job runs
+    # under, and the id the web assets are published under is read back out of
+    # it. The display titles this run also carries ('P.Herc. 37', 'Cr. 2') would
+    # have given 'PHerc37Cr2'.
+    fake, _config, _recorded = queue(stages=stages(archive=False))
+    args = fake.by_job_name('webify')
+    job_name = args[args.index('--name') + 1]
+    assert pipeline_webify.object_id_from_job_name(job_name) == 'PHerc0037Cr02'
+
+
+# --- the standalone fallback name -------------------------------------------
+#
+# With no --name (a hand-run stage job, not a submitted one), the job name comes
+# off the registration parent's directory. Splitting on the first underscore
+# truncated the pipeline names that carry one, which sent the run to a different
+# object than its parent.
+
+def test_the_fallback_name_drops_the_parents_stage_and_timestamp():
+    assert pipeline_webify.pipeline_name_from_dataset(
+        'PHerc0010Cr01_reg_20240103_000000') == 'PHerc0010Cr01'
+
+
+def test_the_fallback_name_keeps_an_underscore_from_a_named_pherc():
+    assert pipeline_webify.pipeline_name_from_dataset(
+        'PHercParis_2Cr01_reg_20240103_000000') == 'PHercParis_2Cr01'
+    assert pipeline_webify.pipeline_name_from_dataset(
+        'PHerc0021Cr1_Fackelmann_reg_20240103_000000'
+    ) == 'PHerc0021Cr1_Fackelmann'
+
+
+def test_the_fallback_name_keeps_a_directory_it_cant_parse_whole():
+    # No stage/timestamp suffix to be sure of dropping, so nothing is dropped --
+    # better a long job name than one silently cut at the first underscore.
+    assert pipeline_webify.pipeline_name_from_dataset(
+        'PHerc0037Cr02_reg_copy') == 'PHerc0037Cr02_reg_copy'
+
+
+def test_the_fallback_name_survives_the_round_trip_to_an_object_id():
+    # The two halves of a standalone run: parent directory -> job name -> id.
+    # The padding has to reach the published assets by this path too.
+    name = pipeline_webify.pipeline_name_from_dataset(
+        'PHerc0010Cr01_reg_20240103_000000')
+    job_name = f'{name}_webify_20260918_180544'
+    assert pipeline_webify.object_id_from_job_name(job_name) == 'PHerc0010Cr01'

@@ -789,6 +789,16 @@ def test_mvs_smooth_defaults_to_zero():
     assert pipeline_recon.MVS_SMOOTH_DEFAULT == 0
 
 
+def test_texture_max_size_is_stated_in_the_recon_args(built_job):
+    # pgs-recon defaults `--texture-max-size` and `pgs-retexture
+    # --max-texture-size` to 0 (unbounded). Both atlases are of the same mesh,
+    # so the cap is one constant and the recon side states it in every job's
+    # args -- an omitted argument is inherited from the manifest instead.
+    assert pipeline_recon.TEXTURE_MAX_SIZE == 8192
+    args = built_job().recon_args
+    assert args[args.index('--texture-max-size') + 1] == '8192'
+
+
 @pytest.fixture
 def built_job(tmp_path, monkeypatch):
     """`build_job()` with container resolution stubbed out.
@@ -921,23 +931,29 @@ def test_coarsen_is_not_stated_when_there_is_no_refine(built_job):
     assert '--no-mvs-refine' in args
 
 
-def test_effective_mvs_smooth_reads_the_last_occurrence():
+def test_effective_int_arg_reads_the_last_occurrence():
     # The passthrough goes last and pgs-recon takes the last of a repeated
     # option, so `-- --mvs-smooth 2` overrides the default. What a dataset was
     # reconstructed with is therefore the last value, not ours.
-    assert pipeline_recon.effective_mvs_smooth(
-        ['--mvs-smooth', '0', '--threads', '16']) == 0
-    assert pipeline_recon.effective_mvs_smooth(
-        ['--mvs-smooth', '0', '--threads', '16', '--mvs-smooth', '2']) == 2
+    assert pipeline_recon.effective_int_arg(
+        ['--mvs-smooth', '0', '--threads', '16'], '--mvs-smooth') == 0
+    assert pipeline_recon.effective_int_arg(
+        ['--mvs-smooth', '0', '--threads', '16', '--mvs-smooth', '2'],
+        '--mvs-smooth') == 2
+    assert pipeline_recon.effective_int_arg(
+        ['--texture-max-size', '8192', '--texture-max-size', '0'],
+        '--texture-max-size') == 0
 
 
-def test_effective_mvs_smooth_is_none_when_unstated_or_unparseable():
+def test_effective_int_arg_is_none_when_unstated_or_unparseable():
     # None means "whatever pgs-recon defaults to"; this records intent rather
     # than validating, so a malformed value is reported as unknown, not raised.
-    assert pipeline_recon.effective_mvs_smooth(['--threads', '16']) is None
-    assert pipeline_recon.effective_mvs_smooth(['--mvs-smooth']) is None
-    assert pipeline_recon.effective_mvs_smooth(
-        ['--mvs-smooth', 'lots']) is None
+    assert pipeline_recon.effective_int_arg(
+        ['--threads', '16'], '--mvs-smooth') is None
+    assert pipeline_recon.effective_int_arg(
+        ['--mvs-smooth'], '--mvs-smooth') is None
+    assert pipeline_recon.effective_int_arg(
+        ['--mvs-smooth', 'lots'], '--mvs-smooth') is None
 
 def test_enhancements_drop_the_passthrough_separator():
     # `--` hands the rest to pgs-convert's enhancement parser; it is not itself

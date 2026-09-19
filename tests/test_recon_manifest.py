@@ -203,3 +203,43 @@ def test_finalize_marks_the_same_file_complete(tmp_path):
     assert written['complete'] is True
     assert written['outputs'] == {'mesh': {'path': 'a.obj'}}
     assert not list(tmp_path.glob('*.tmp'))
+
+
+# --------------------------------------------------------------------------
+# mesh sidecars
+# --------------------------------------------------------------------------
+
+def write_mesh(dir_path: Path, stem: str, pages: int) -> Path:
+    """A minimal OBJ + MTL naming `pages` texture images, as OpenMVS splits one."""
+    obj = dir_path / f'{stem}.obj'
+    obj.write_text(f'mtllib {stem}.mtl\nv 0 0 0\n')
+    names = [f'{stem}.jpg'] + [f'{stem}{i}.jpg' for i in range(1, pages)]
+    (dir_path / f'{stem}.mtl').write_text(
+        ''.join(f'newmtl m{i}\nmap_Kd {n}\n' for i, n in enumerate(names)))
+    for name in names:
+        (dir_path / name).write_bytes(b'x')
+    return obj
+
+
+def test_sidecars_follow_every_page_of_a_split_atlas(tmp_path):
+    # The cap (pipeline_recon.TEXTURE_MAX_SIZE) is what makes this a list: a mesh
+    # over it ships as several pages, so nothing may assume `<stem>.jpg` alone.
+    mesh = write_mesh(tmp_path, 'scan_IR940', pages=3)
+    assert [p.name for p in pipeline_meta.mesh_sidecars(mesh)] == [
+        'scan_IR940.mtl', 'scan_IR940.jpg', 'scan_IR9401.jpg',
+        'scan_IR9402.jpg']
+
+
+def test_sidecars_skip_references_that_do_not_resolve(tmp_path):
+    # A record of what shipped, not a validator: a missing page is left out
+    # rather than raising in the middle of finalizing a finished dataset.
+    mesh = write_mesh(tmp_path, 'scan', pages=2)
+    (tmp_path / 'scan1.jpg').unlink()
+    assert [p.name for p in pipeline_meta.mesh_sidecars(mesh)] == [
+        'scan.mtl', 'scan.jpg']
+
+
+def test_sidecars_are_empty_when_the_mesh_names_no_material(tmp_path):
+    mesh = tmp_path / 'bare.obj'
+    mesh.write_text('v 0 0 0\n')
+    assert pipeline_meta.mesh_sidecars(mesh) == []

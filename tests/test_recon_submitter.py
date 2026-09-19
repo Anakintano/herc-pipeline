@@ -36,6 +36,7 @@ pytestmark = pytest.mark.pipeline
 from conftest import FakeBackend, FakeGlobusConfig, FakeSbatch, make_layout
 
 try:
+    import metadata as pipeline_meta
     import pipeline_recon
     import submit_recon_pipeline as recon
     import submit_uber_pipeline
@@ -99,7 +100,6 @@ def queue(tmp_path, monkeypatch):
             gpu_partition='gpu-part',
             artifact_uuid='artifact-uuid',
             dry_run=False,
-            record=True,
         )
         kwargs.update(overrides)
         _pid, config = recon.queue_pipeline(**kwargs)
@@ -533,6 +533,24 @@ def test_nothing_is_recorded_when_recording_is_off(queue):
     assert recorded == []
 
 
+def test_a_reloaded_no_publish_config_is_not_recorded(queue):
+    # --no-publish lives on in the saved config's stage flags, where
+    # args.publish no longer sees it. Recording the run would name an
+    # output_path the job never writes, which hercdb reports as complete.
+    _fake, _config, recorded = queue(
+        stages={'pgs': {'enabled': True, 'flags': ['--no-publish']},
+                'archive': {'enabled': False, 'flags': []}})
+    assert recorded == []
+
+
+def test_record_pipeline_still_forces_a_no_publish_run(queue):
+    _fake, _config, recorded = queue(
+        record=True,
+        stages={'pgs': {'enabled': True, 'flags': ['--no-publish']},
+                'archive': {'enabled': False, 'flags': []}})
+    assert len(recorded) == 1
+
+
 def test_a_config_round_trip_keeps_the_stages_it_was_run_with(queue):
     _fake, config, _recorded = queue(
         stages=stages(archive=False, pgs_flags=['--no-mvs-refine']))
@@ -829,6 +847,15 @@ def test_a_headless_run_queues_the_batch_and_exits_zero(run_main):
     assert names == ALL_JOBS * 2
     assert len(run_main.backend.pipelines) == 2
     assert [p[1] for p in run_main.backend.processes] == ['PGS', 'PGS']
+
+
+def test_a_recorded_pipeline_carries_the_shared_pipeline_version(run_main):
+    # hercdb>=0.3.8 stores this on the Pipeline node, which is the only record a
+    # submission that never finished a stage leaves behind. It has to be the same
+    # semver the stages write into the datasets, not a second answer.
+    code = run_main(cfgs=[entry()])
+    assert code == submit_uber_pipeline.EXIT_OK
+    assert run_main.backend.pipeline_versions == [pipeline_meta.PIPELINE_VERSION]
 
 
 def test_a_headless_run_reaches_no_prompt_at_all(run_main, monkeypatch):

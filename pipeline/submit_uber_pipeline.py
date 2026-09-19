@@ -34,6 +34,9 @@ import pipeline_recon
 # Likewise for the camera file the REG stage resects against: the rule lives with
 # the script that reads it.
 import pipeline_registration
+# The pipelines' own semver, recorded on the hercdb Pipeline node so a submission
+# can be tied to the code that made it, not just to the dataset records it writes.
+import metadata as pipeline_meta
 from common import (Layout, REL_PROCESSED_DIR, PROCESSED_TYPE_PGS,
                     PROCESSED_TYPE_SPEC, PROCESSED_TYPE_REG,
                     PROCESSED_TYPE_WEB,
@@ -985,13 +988,17 @@ def report_headless_batch(batch_path, n_total, n_queued, record=True):
     -- so it counts as trouble.
 
     ``record=False`` (a dry run, or --no-record-pipeline) means no recording was
-    asked for, so there is nothing to hold against the run.
+    asked for, so there is nothing to hold against the run. With it on, the
+    denominator is ``record_expected_tally()`` rather than the batch size: a
+    pipeline a submitter deliberately left unrecorded (a --no-publish run) never
+    asked, so it is not a miss.
     """
     n_recorded = record_tally()
+    n_expected = record_expected_tally()
     parts = [f'queued {n_queued}/{n_total}']
-    parts.append(f'recorded {n_recorded}/{n_total}' if record
+    parts.append(f'recorded {n_recorded}/{n_expected}' if record
                  else 'recording off')
-    ok = n_queued == n_total and (not record or n_recorded == n_total)
+    ok = n_queued == n_total and (not record or n_recorded == n_expected)
     color = 'ansigreen' if ok else 'ansired'
     print()
     print_fmt(HTML(f'<{color}>Batch {escape(str(batch_path))}: '
@@ -1039,15 +1046,26 @@ def prompt_save_configs():
 # warning nobody reads is exactly what report_headless_batch() exists to catch.
 _n_recorded = 0
 
+# Pipelines that *asked* to be recorded over the same window, and so the
+# denominator the closing summary holds the tally to. Not the batch size:
+# recording is per pipeline, and a --no-publish run deliberately doesn't.
+_n_record_expected = 0
+
 
 def reset_record_tally():
-    global _n_recorded
+    global _n_recorded, _n_record_expected
     _n_recorded = 0
+    _n_record_expected = 0
 
 
 def record_tally():
     """How many pipelines _record_pipeline() has fully recorded in hercdb."""
     return _n_recorded
+
+
+def record_expected_tally():
+    """How many pipelines _record_pipeline() was asked to record."""
+    return _n_record_expected
 
 
 def _record_pipeline(uber_job_id, artifact_uuid, start_iso, stages):
@@ -1058,10 +1076,15 @@ def _record_pipeline(uber_job_id, artifact_uuid, start_iso, stages):
     continues on any individual failure so a recording problem never blocks
     submission. No-op when no backend is configured or no artifact UUID is known.
 
-    Counts a pipeline in ``record_tally()`` only when it *and* every one of its
-    processes landed.
+    Counts a pipeline in ``record_expected_tally()`` on every call, and in
+    ``record_tally()`` only when it *and* every one of its processes landed.
+
+    The Pipeline node carries ``metadata.PIPELINE_VERSION``, the same semver the
+    stages write into each dataset's ``software.pipeline.version`` -- so a
+    submission that never produced a dataset still says which code queued it.
     """
-    global _n_recorded
+    global _n_recorded, _n_record_expected
+    _n_record_expected += 1
     if backend is None:
         return
     if not artifact_uuid:
@@ -1074,7 +1097,9 @@ def _record_pipeline(uber_job_id, artifact_uuid, start_iso, stages):
     # are already in the scheduler by the time we get here, so catch it: a
     # recording problem must never abort the rest of the batch.
     try:
-        pl = backend.initialize_pipeline(uber_job_id, artifact_uuid, start_iso)
+        pl = backend.initialize_pipeline(
+            uber_job_id, artifact_uuid, start_iso,
+            version=pipeline_meta.PIPELINE_VERSION)
     except Exception as e:
         print_fmt(HTML(f'<ansiyellow>Could not record pipeline {uber_job_id}: '
                        f'{escape(str(e))}</ansiyellow>'))

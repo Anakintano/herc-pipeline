@@ -14,7 +14,14 @@ from datetime import datetime as dt, timezone as tz
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-SCHEMA_VERSION = '2.0'
+SCHEMA_VERSION = '2.1'
+
+# What the pipelines themselves are at: one semver shared by all of them, recorded
+# in every dataset's `software.pipeline.version`, so a corpus can be split by
+# output rather than by reading each record's git commit. Any change to a pipeline
+# is worth weighing for a bump; METADATA_SCHEMA.md says what moves which component
+# and leaves the call to whoever makes the change.
+PIPELINE_VERSION = '2.1.0'
 
 DATASET_TYPE_PGS_RAW = 'pgs_raw'
 DATASET_TYPE_SPECTRAL_RAW = 'spectral_raw'
@@ -474,6 +481,37 @@ def file_entries(paths: Iterable[Path], base: Path) -> List[Dict[str, Any]]:
     return [file_entry(p, base) for p in paths]
 
 
+def mesh_sidecars(mesh: Path) -> List[Path]:
+    """The .mtl files an OBJ names, and the texture images those reference.
+
+    A mesh whose atlas exceeds the texture cap ships as several pages, so its
+    textures are a list rather than `mesh.with_suffix('.jpg')`. References that
+    do not resolve are skipped: this records what shipped, and is no validator.
+    """
+    mesh = Path(mesh)
+    found: List[Path] = []
+
+    def _add(path: Path) -> bool:
+        if path.is_file() and path not in found:
+            found.append(path)
+            return True
+        return False
+
+    for line in mesh.read_text(errors='replace').splitlines():
+        if not line.startswith('mtllib '):
+            continue
+        for name in line.split()[1:]:
+            mtl = mesh.parent / name
+            if not _add(mtl):
+                continue
+            for mtl_line in mtl.read_text(errors='replace').splitlines():
+                # `map_Kd [options] <file>`: the filename is the last token, and
+                # OpenMVS writes no options.
+                if mtl_line.startswith('map_Kd ') and mtl_line.split()[1:]:
+                    _add(mesh.parent / mtl_line.split()[-1])
+    return found
+
+
 def directory_entries(directory: Path, base: Path) -> List[Dict[str, Any]]:
     """Recursively enumerate every file under directory, relative to base."""
     directory = Path(directory)
@@ -593,6 +631,7 @@ def initial_metadata(
         'software': {
             'pipeline': {
                 'name': pipeline_name,
+                'version': PIPELINE_VERSION,
                 'git_commit': git['commit'],
                 'git_branch': git['branch'],
                 'git_dirty': git['dirty'],

@@ -28,9 +28,13 @@ from packaging.specifiers import SpecifierSet
 # or hide every dataset they do get back. 0.3.5 then records a REG or WEB
 # process whose inputs came from an *earlier* pipeline, which is every
 # registration-only and webify-only submission: before it, those pipelines queued
-# fine but recorded nothing, and a headless batch exited 1 on a clean run. Require
-# >=0.3.5 and stay below the next breaking line.
-SUPPORTED_HERCDB = SpecifierSet(">=0.3.5,<0.4")
+# fine but recorded nothing, and a headless batch exited 1 on a clean run. 0.3.8
+# takes an optional `version` on initialize_pipeline and records it on the Pipeline
+# node; _record_pipeline() always sends one, and on an older install that argument
+# is a TypeError the recording path would swallow as a warning -- so the floor moves
+# rather than the call being made conditional. Require >=0.3.8 and stay below the
+# next breaking line.
+SUPPORTED_HERCDB = SpecifierSet(">=0.3.8,<0.4")
 
 
 def check_hercdb_version() -> str:

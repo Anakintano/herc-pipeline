@@ -313,6 +313,19 @@ def resolve_overlay(container, overlay_root: Path) -> Optional[Path]:
     return overlay if overlay.exists() else None
 
 
+def log_container(logger, role: str, container, overlay=None) -> None:
+    """Report one resolved image, and its overlay, into the job log.
+
+    INFO, not DEBUG: the image decides which binaries ran, and reasoning about a
+    batch of runs means proving the image was constant across them. The .sif name
+    carries the version, so this line is the difference between a comparison and
+    a guess -- reading a tool's own build banner out of the output is the
+    workaround, and only some of them print one.
+    """
+    logger.info(f'{role}: {str(container)}'
+                f'{f" ({str(overlay)})" if overlay is not None else ""}')
+
+
 def rss_str(kb: Optional[int]) -> str:
     """A peak-RSS number in the units a `--mem` request is written in."""
     if not kb:
