@@ -202,17 +202,17 @@ The working trees (`<scratch_dir>/herculaneum-processing`, including `logs/` and
 
 | Prefix | Used by | Minimum version |
 | --- | --- | --- |
-| `pgs-recon*.sif` | recon, registration | **`>=2.0.0-alpha.9`** |
+| `pgs-recon*.sif` | recon, registration | **`>=2.0.0-alpha.10`** |
 | `registration-toolkit*.sif` | recon, registration | **`>=2.0.0-alpha.3`** |
 | `spectral-analysis*.sif` | spectral | — |
-| `preppy*.sif` | webify | — |
+| `preppy*.sif` | webify | **`>=1.2.2`** |
 
 Three ways this bites:
 
 - **The webify container was renamed** from `voyager-preppy` to `preppy`. Because
   the glob is prefix-anchored, a copied-over `voyager-preppy-*.sif` will **not** be
   found. Rename it.
-- **The version comes from the filename** (`pgs-recon-2.0.0-alpha.9.sif`). A
+- **The version comes from the filename** (`pgs-recon-2.0.0-alpha.10.sif`). A
   container called plain `pgs-recon.sif` cannot satisfy a requirement however new
   it is, and is refused with a message saying so. Rename it rather than rebuilding.
 - **The minimums are enforced** in `common.CONTAINER_MIN_VERSIONS`, before the

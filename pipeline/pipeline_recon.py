@@ -2083,6 +2083,9 @@ def stage_finish(job: ReconJob, stage: ReconStage, first: str, last: str,
     depth_preview = working_dir / f'{job_name}_depth_preview.png'
     position_map = working_dir / 'mvs' / f'{job_name}_2_position_map.tif'
     ir940_mesh = working_dir / f'{job_name}_IR940.obj'
+    # Not '*_final.tif': registration resolves the reordered colour mesh with a
+    # '*_final.obj' glob that a second '_final' stem would make ambiguous.
+    ir940_ortho = working_dir / f'{job_name}_IR940_reordered.tif'
     archive = working_dir / 'intermediate.tar.gz'
 
     # Everything up to packaging reads mvg/ and mvs/, which packaging deletes.
@@ -2285,6 +2288,31 @@ def stage_finish(job: ReconJob, stage: ReconStage, first: str, last: str,
             if recon_manifest is not None:
                 recon_manifest.unlink(missing_ok=True)
 
+    # Reorder the IR940 texture into a single ortho image. The retexture above
+    # answers with a projective multi-chart atlas, which is a fine mesh texture
+    # and no kind of picture; this is the 940 band as a flat image, and what the
+    # web ladder is built from downstream.
+    #
+    # --orientation canonical for its own sake, not to match the colour reorder:
+    # the default obb frame takes its axis signs from a bounding box that follows
+    # no convention, so the same object comes out rotated or mirrored from one
+    # scan to the next. Sampling is left at the default --sampling-mode auto,
+    # which takes the scale from the atlas pgs-retexture packed -- the density
+    # the 940 band was captured at, and no reason to resample off it here.
+    #
+    # It reads only the mesh and its atlas, both of which survive packaging, so
+    # it sits outside the archive guard beside the depth preview -- a resumed
+    # job that already packaged can still backfill it.
+    if not _done(logger, job, 'IR940 texture reorder', ir940_ortho):
+        with step(logger, 'reordering IR940 texture'):
+            run_container([
+                'rt_reorder_texture',
+                '-i', str(ir940_mesh),
+                '-o', str(ir940_ortho),
+                '--orientation', 'canonical',
+            ], container=job.rt_container, overlay=job.rt_overlay)
+        _mark_done(job, ir940_ortho)
+
     # Render the colormapped depth preview. Texels with no surface are NaN in
     # the depth map and come through transparent here rather than colormapped,
     # so they don't read as the shallowest measured depth.
@@ -2325,6 +2353,8 @@ def stage_finish(job: ReconJob, stage: ReconStage, first: str, last: str,
                 ir940_mesh, working_dir),
             'ir940_mesh_sidecars': pipeline_meta.file_entries(
                 pipeline_meta.mesh_sidecars(ir940_mesh), working_dir),
+            'ir940_ortho_texture': pipeline_meta.file_entry(
+                ir940_ortho, working_dir),
             'depth_map': pipeline_meta.file_entry(
                 depth_map, working_dir),
             'depth_map_preview': pipeline_meta.file_entry(

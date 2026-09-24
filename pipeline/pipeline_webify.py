@@ -10,7 +10,7 @@ import re
 import sys
 from datetime import datetime as dt, timezone as tz
 from pathlib import Path
-from typing import Sequence
+from typing import Optional, Sequence
 import json
 
 from educelab.hpc.lmod import module
@@ -23,8 +23,9 @@ add_cwd_to_path()
 from cluster import load_profile
 from common import (Layout, PROCESSED_TYPE_WEB,
                     SLURM_JOB_ID, SLURM_NODE_NAME, UBER_JOB_ID, setup_logging,
-                    log_container, require_n, resolve_container, resolve_overlay,
-                    run_container, step, publish as publish_dataset)
+                    log_container, find_n, require_n, resolve_container,
+                    resolve_overlay, run_container, step,
+                    publish as publish_dataset)
 from pipeline_spectral import ENHANCEMENT_PASSES
 import metadata as pipeline_meta
 
@@ -54,6 +55,11 @@ PREPPY_ARGS = ['--keep-tmp']
 # real-world centimeters via the MVG sample-square (pgs-recon --mvg-autoscale),
 # so the delivered geometry is in cm — matching preppy's default scene unit.
 MESH_UNITS = 'cm'
+
+# The reordered IR940 texture in the PGS dataset: the 940 nm band as one flat
+# ortho image, at the resolution its retexture atlas carries
+# (pipeline_recon.stage_finish).
+IR940_ORTHO_GLOB = '*_IR940_reordered.tif'
 
 # Credit / copyright line stamped into every object manifest.
 CREDIT = '(c) University of Kentucky. All rights reserved.'
@@ -130,6 +136,27 @@ def object_id_from_job_name(job_name: str) -> str:
     might hold does not.
     """
     return re.sub(r'[^A-Za-z0-9_]', '', _JOB_NAME_SUFFIX.sub('', job_name))
+
+
+def find_ir940_ortho(pgs_dir: Path, logger) -> Optional[Path]:
+    """The reordered IR940 texture in a PGS dataset, or None if it has none.
+
+    The one optional input this stage takes. The recon stage only began writing
+    the image at pipeline 2.2.0, and a web dataset built from an older PGS
+    parent is a perfectly good one with a shorter image ladder -- requiring it
+    would instead make every earlier reconstruction unwebifiable without
+    re-running the whole recon.
+
+    More than one is a miss rather than a pick: two reordered textures in a
+    dataset means something upstream is not what this stage thinks it is, and
+    silently deploying whichever sorted first would bury that.
+    """
+    found, msg = find_n(pgs_dir, IR940_ORTHO_GLOB)
+    if found is None:
+        logger.warning(f'no reordered IR940 texture in {pgs_dir} ({msg}); the '
+                       f'PGS dataset predates pipeline 2.2.0 -- deploying '
+                       f'without the IR940 image ladder')
+    return found
 
 
 def _build_format_args(jpg_dir: Path):
@@ -315,11 +342,15 @@ def main():
     # 940 nm band by the recon/PGS stage) — surfaced as its own variant.
     ir940_mesh = require_n(pgs_dir, '*_IR940.obj', logger=logger)
     rgb_img = require_n(spec_dir, '*_PSC.tif', logger=logger)
-    # 2D image ladder: only the 1050 nm IR band (the meshed wavelength) across
-    # its enhancement passes (FE1..FEn). The 940 nm band is surfaced on the web
-    # as a 3D mesh variant (above) but is not given a flat-image ladder here.
+    # 2D image ladder from the spectral dataset: only the 1050 nm IR band (the
+    # meshed wavelength) across its enhancement passes (FE1..FEn). The spectral
+    # 940 nm band is surfaced on the web as a 3D mesh variant (above) and gets
+    # no flat-image ladder; the 940 nm image deployed below is the PGS one.
     ir_imgs = require_n(spec_dir, '*M1050IR*_FE*.tif',
                         cnt=len(ENHANCEMENT_PASSES), logger=logger)
+    # The PGS rig's 940 nm band as a flat image. Optional, and the only input
+    # here that is -- see find_ir940_ortho.
+    ir940_ortho = find_ir940_ortho(pgs_dir, logger)
 
     # generate multiscale images
     with step(logger, 'generating web versions of image files'):
@@ -332,6 +363,14 @@ def main():
             logger.info(f' - {ir_img.name}')
             run_container([
                 'convert', str(ir_img), '-quiet', *formats
+            ], container=prep_container, overlay=prep_overlay)
+        # No -colorspace: this one is already the 8-bit band the retexture was
+        # built from, as are the spectral IR images above. Only the CIELab
+        # colour master needs converting.
+        if ir940_ortho is not None:
+            logger.info(f' - {ir940_ortho.name}')
+            run_container([
+                'convert', str(ir940_ortho), '-quiet', *formats
             ], container=prep_container, overlay=prep_overlay)
 
     # write preppy batch file
@@ -403,6 +442,12 @@ def main():
 
     # Finalize dataset metadata: hash outputs, set complete=true.
     logger.info('finalizing dataset metadata')
+    # Recorded here rather than with the rest of the processing parameters: the
+    # record is opened before the parents are globbed, and this is the one
+    # parameter that is not settled until they have been. It says a missing
+    # IR940 ladder was the parent's age and not a conversion that failed.
+    job_metadata['parameters']['processing']['ir940_ortho_ladder'] = (
+        ir940_ortho is not None)
     jpg_files = sorted(jpg_dir.glob('*.jpg'))
     outputs = {
         'voyager_package': pipeline_meta.directory_entries(

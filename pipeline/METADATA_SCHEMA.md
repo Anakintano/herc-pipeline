@@ -75,6 +75,7 @@ describes, and add the row below.
 |---|---|
 | `2.0.0` | everything before the field existed. A record with no `version` is 2.0.0 |
 | `2.1.0` | the texture atlas capped at 8192 px on both texturing paths, so a mesh whose atlas exceeds it ships as several texture pages |
+| `2.2.0` | the recon stage reorders the IR940 texture into `*_IR940_reordered.tif`, and webify deploys a JPEG ladder from it when the PGS parent carries one |
 
 ## Top level
 

@@ -245,21 +245,26 @@ def raw_dataset_path(path, rel_raw_dir: Path) -> Path:
 # admits `alpha.10`, `-beta`, `-rc1` and the eventual release alike, and still
 # refuses 1.x including `1.8.0-alpha.1`.
 #
-# The floor is alpha.9 because each alpha from .3 on added something this
+# The floor is alpha.10 because each alpha from .3 on added something this
 # pipeline now states unconditionally -- `pgs-retexture --capture`,
 # `--filter-cc-area`, the `decimate` stage, `--drop-below-ground`,
-# `--mvs-coarsen`, then `--mvs-decimate`/`--decimate-ratio`. DECISIONS.md
-# ("Container version pins") has the table of which alpha added what and how
-# each older one fails; the expensive ones fail an hour into `finish`, which is
-# what these pins move onto the login node.
+# `--mvs-coarsen`, `--mvs-decimate`/`--decimate-ratio` -- and alpha.9 is
+# excluded on top of that: it is the last build carrying `pgs-calibrate`,
+# which a registration run silently falls back to instead of failing.
+# DECISIONS.md ("Container version pins") has the table of which alpha added
+# what and how each older one fails; the expensive ones fail an hour into
+# `finish`, which is what these pins move onto the login node.
 #
 # `registration-toolkit` is pinned for `rt_reorder_texture --orientation
 # canonical` (2.0.0-alpha.3), which `finish` passes unconditionally. Without it
 # reorder derives its sampling frame from an OBB whose axis signs follow no
 # convention, so the flattened texture's orientation is unrelated to the one
 # `pgs-sfm-orient` just established -- mirrored, on our scans.
+#
+# `preppy` is pinned at 1.2.2, the minimum the webify pipeline requires.
 CONTAINER_MIN_VERSIONS = {'pgs-recon': '>=2.0.0-alpha.10',
-                          'registration-toolkit': '>=2.0.0-alpha.3'}
+                          'registration-toolkit': '>=2.0.0-alpha.3',
+                          'preppy': '>=1.2.2'}
 
 
 @lru_cache(maxsize=None)

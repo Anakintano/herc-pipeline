@@ -15,6 +15,7 @@ record all have to agree on.
 Skipped when the pipeline extra isn't installed (CI installs only the copytool
 and test extras), since the modules under test import educelab-hpc and friends.
 """
+import logging
 from pathlib import Path
 
 import pytest
@@ -672,3 +673,47 @@ def test_the_fallback_name_survives_the_round_trip_to_an_object_id():
         'PHerc0010Cr01_reg_20240103_000000')
     job_name = f'{name}_webify_20260918_180544'
     assert pipeline_webify.object_id_from_job_name(job_name) == 'PHerc0010Cr01'
+
+
+# --- the reordered IR940 texture, the one optional input ---------------------
+#
+# The recon stage only began writing '*_IR940_reordered.tif' at pipeline 2.2.0.
+# Every other input here is require_n'd and fatal when missing; this one has to
+# degrade, or a web run against any earlier reconstruction would need the whole
+# recon re-run to produce an image the mesh variants never needed.
+
+def test_the_ir940_ortho_texture_is_found_when_the_pgs_parent_has_one(tmp_path):
+    (tmp_path / 'PHerc0037Cr02_IR940_reordered.tif').touch()
+    logger = logging.getLogger('test-webify')
+    found = pipeline_webify.find_ir940_ortho(tmp_path, logger)
+    assert found == tmp_path / 'PHerc0037Cr02_IR940_reordered.tif'
+
+
+def test_a_pgs_parent_without_one_webifies_anyway(caplog, tmp_path):
+    # A pre-2.2.0 reconstruction: the mesh deliverables are all there, the flat
+    # 940 image is not. The run continues with a shorter image ladder.
+    (tmp_path / 'PHerc0037Cr02_IR940.obj').touch()
+    (tmp_path / 'PHerc0037Cr02_final.obj').touch()
+    logger = logging.getLogger('test-webify')
+    with caplog.at_level(logging.WARNING):
+        assert pipeline_webify.find_ir940_ortho(tmp_path, logger) is None
+    assert 'IR940' in caplog.text
+
+
+def test_two_ir940_ortho_textures_deploy_neither(caplog, tmp_path):
+    # Not a pick: a second one means the PGS dataset is not the shape this
+    # stage thinks it is, and shipping whichever sorted first would bury that.
+    (tmp_path / 'a_IR940_reordered.tif').touch()
+    (tmp_path / 'b_IR940_reordered.tif').touch()
+    logger = logging.getLogger('test-webify')
+    with caplog.at_level(logging.WARNING):
+        assert pipeline_webify.find_ir940_ortho(tmp_path, logger) is None
+
+
+def test_the_ir940_ortho_glob_does_not_match_the_mesh_or_its_atlas(tmp_path):
+    # '*_IR940.obj' and its multi-chart atlas pages sit in the same directory.
+    for name in ('PHerc0037Cr02_IR940.obj', 'PHerc0037Cr02_IR940.jpg',
+                 'PHerc0037Cr02_IR9401.jpg', 'PHerc0037Cr02_final.tif'):
+        (tmp_path / name).touch()
+    logger = logging.getLogger('test-webify')
+    assert pipeline_webify.find_ir940_ortho(tmp_path, logger) is None

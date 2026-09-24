@@ -21,7 +21,7 @@ SCHEMA_VERSION = '2.1'
 # output rather than by reading each record's git commit. Any change to a pipeline
 # is worth weighing for a bump; METADATA_SCHEMA.md says what moves which component
 # and leaves the call to whoever makes the change.
-PIPELINE_VERSION = '2.1.0'
+PIPELINE_VERSION = '2.2.0'
 
 DATASET_TYPE_PGS_RAW = 'pgs_raw'
 DATASET_TYPE_SPECTRAL_RAW = 'spectral_raw'

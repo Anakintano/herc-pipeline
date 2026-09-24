@@ -1368,9 +1368,10 @@ def test_an_absent_container_still_reports_the_glob(tmp_path):
 
 
 def test_containers_with_no_minimum_are_unfiltered(tmp_path):
-    root = containers(tmp_path, 'preppy-0.1.0.sif')
-    assert 'preppy' not in common.CONTAINER_MIN_VERSIONS
-    assert common.resolve_container('preppy', root).name == 'preppy-0.1.0.sif'
+    root = containers(tmp_path, 'spectral-analysis-0.1.0.sif')
+    assert 'spectral-analysis' not in common.CONTAINER_MIN_VERSIONS
+    assert common.resolve_container('spectral-analysis', root).name == \
+        'spectral-analysis-0.1.0.sif'
 
 
 # --------------------------------------------------------------------------

@@ -300,7 +300,7 @@ archiving off until you pass `--archive` or edit the file. For registration,
 `--no-publish` is the flag for inspecting a solve: the pgs-localize report, the QA
 renders and the alignment diffs all survive in the working directory. For webify
 it is the flag for eyeballing a derivative set — the glb variants, the object
-manifest and the JPEG ladder — before any of it is published, and for spectral
+manifest and the JPEG ladders — before any of it is published, and for spectral
 the flag for comparing enhancement passes before a retune is committed to.
 
 `--mvs-smooth` (recon-only) is a third tri-state and goes *after* the `--`, into
@@ -433,6 +433,7 @@ an out-of-date `.sif` fails on the login node rather than an hour into a job.
 |---|---|---|
 | `pgs-recon` | `>=2.0.0-alpha.10` | the staged `--from`/`--to` range, the `pgs-recon.json` manifest, stage-level `--mvs-decimate`/`--decimate-ratio`, and `pgs-localize` |
 | `registration-toolkit` | `>=2.0.0-alpha.3` | `rt_reorder_texture --orientation canonical`, which `finish` passes unconditionally |
+| `preppy` | `>=1.2.2` | required by the webify pipeline |
 
 2.0.0 is unreleased, so the pin names a prerelease — semver sorts every prerelease
 below the release, and a plain `>=2.0.0` would refuse all of them. Which alpha
@@ -526,6 +527,29 @@ one page whatever the others do.
 `-- --texture-max-size 0` restores pgs-recon's own default for the recon side only,
 leaving an uncapped colour atlas against a capped IR940 one. `texture_max_size` in
 the dataset record is the value pgs-recon acted on, so a run that did this says so.
+
+**The IR940 atlas is also reordered, into an image rather than a mesh.**
+`finish` runs a second `rt_reorder_texture` over `*_IR940.obj` and writes
+`*_IR940_reordered.tif` (`outputs.ir940_ortho_texture`): the 940 nm band as one
+flat ortho picture instead of the multi-chart atlas the retexture answers with.
+`--orientation canonical` is for repeatability, not to match the colour reorder:
+the default `obb` frame takes its axis signs from a bounding box that follows no
+convention, so the same object comes out rotated or mirrored from one scan to the
+next. Sampling stays at the default `--sampling-mode auto`, which takes the scale
+from the atlas `pgs-retexture` packed — so the image is the resolution the 940
+band was captured at, and is **not** on the colour reorder's pixel grid (`auto`
+reads each mesh's own atlas density: measured, a 2048² atlas reorders to 2047²
+and a 512² one to 511²). Nothing wants them matched — the web's colour is the
+spectral CIELab master, not this photogrammetry texture.
+
+The name is `_reordered` and not `_final` because registration resolves the colour
+mesh with a `*_final.obj` glob, which a second `_final` stem would make ambiguous.
+
+It is written **after** packaging rather than inside it, since it reads only the
+mesh and its atlas — both of which survive into the dataset — so a job resumed
+past the archive still backfills it. Reconstructions from before pipeline 2.2.0
+have no such image; [`pipeline_webify.py`](pipeline_webify.py) treats it as its one
+optional input and ships a shorter image ladder rather than refusing them.
 
 Why the cap is 8192, and what it implies for packaging, is in
 [`DECISIONS.md`](DECISIONS.md#texture-budget).
