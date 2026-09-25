@@ -9,6 +9,9 @@ switching a profile rather than editing code. Profiles come from a bundled
 explicit ``name`` argument (the submitters' ``--cluster``), then ``$EL_CLUSTER``,
 then the config's ``active`` key.
 
+The user config may also carry a ``[deploy]`` table -- where finished web
+datasets are published to -- read by `load_deploy_profile()`.
+
 A profile is a **value**, fully resolved at construction, and there is
 deliberately no module-level "active profile" to mutate -- what an earlier design
 got wrong, snapshotting paths at ``common``'s import, before any driver had seen
@@ -23,7 +26,7 @@ submitter about *paths*, so the two cannot disagree.
 """
 import os
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Optional, Tuple
 
 try:
@@ -68,13 +71,18 @@ def _merge(base: dict, override: dict) -> dict:
     return merged
 
 
+def _load_config() -> dict:
+    """The bundled config with the user's merged on top."""
+    return _merge(_load_toml(BUNDLED_CONFIG), _load_toml(USER_CONFIG))
+
+
 def _resolve(name=None):
     """Resolve a (cluster_name, profile) pair from the merged config.
 
     Precedence for the cluster name: explicit ``name`` > ``$EL_CLUSTER`` >
     the config's ``active`` key.
     """
-    config = _merge(_load_toml(BUNDLED_CONFIG), _load_toml(USER_CONFIG))
+    config = _load_config()
 
     cluster = name or os.environ.get('EL_CLUSTER') or config.get('active')
     if not cluster:
@@ -179,6 +187,53 @@ def load_profile(name: Optional[str] = None) -> ClusterProfile:
                                      DEFAULT_CLUSTER_ENDPOINT),
         archive_endpoint=profile.get('archive_endpoint',
                                      DEFAULT_ARCHIVE_ENDPOINT),
+    )
+
+
+# The catalog endpoint. No defaults: a wrong host is a deploy to somewhere nobody
+# looks, and a wrong root is an `rsync --delete` over someone else's files, so
+# both are named in the config or the deploy refuses to run.
+_DEPLOY_REQUIRED_KEYS = ('data_host', 'data_root')
+
+
+@dataclass(frozen=True)
+class DeployProfile:
+    """Where finished web datasets are published to, fully resolved.
+
+    Site configuration rather than cluster configuration, but kept in the same
+    TOML under a top-level ``[deploy]`` table so there is one config file and one
+    user override.
+
+    `data_root` is a remote POSIX path, hence `PurePosixPath`: it is only ever
+    handed to rsync, never opened here.
+    """
+    data_host: str                 # rsync destination, '[user@]host'
+    data_root: PurePosixPath       # catalog root on that host
+    state_dir: Path                # deployed.json and the staged index
+    ssh_identity: Optional[Path]   # ssh key, else whatever the agent offers
+
+
+def load_deploy_profile(profile: ClusterProfile) -> DeployProfile:
+    """Load the ``[deploy]`` table as a frozen, fully resolved value.
+
+    Takes the cluster profile because the state directory is a path on *this*
+    cluster: it defaults to ``<project_dir>/web-deploy``, persistent storage
+    beside the containers, rather than scratch, whose purge would lose the
+    record the catalog index is rebuilt from.
+    """
+    deploy = _load_config().get('deploy', {})
+    missing = [k for k in _DEPLOY_REQUIRED_KEYS if not deploy.get(k)]
+    if missing:
+        raise RuntimeError(
+            f'The [deploy] table is missing required keys: '
+            f'{", ".join(missing)}. Add them to {USER_CONFIG}.')
+    identity = deploy.get('ssh_identity')
+    return DeployProfile(
+        data_host=deploy['data_host'],
+        data_root=PurePosixPath(deploy['data_root']),
+        state_dir=_project_subdir(deploy, 'state_dir', profile.project_dir,
+                                  'web-deploy'),
+        ssh_identity=_expand(identity) if identity else None,
     )
 
 

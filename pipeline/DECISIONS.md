@@ -19,6 +19,7 @@ something.
 - [Cheirality gate](#cheirality-gate)
 - [Cluster resolution](#cluster-resolution)
 - [Ground removal](#ground-removal)
+- [Web deployment](#web-deployment)
 
 ## Stage sizing
 
@@ -598,3 +599,94 @@ spent on empty bed.
 default was tuned on report ~0.13. Above 0.4 the fit is refused outright: the
 residuals have stopped hugging a sheet and are filling the band, which means the
 surface bent into the object (uniform over the band would be 0.577).
+
+## Web deployment
+
+**Why the upload order is assets, then the index.** Each of `pipeline_deploy.py`'s
+uploads is harmless alone; what makes the published catalog consistent is that no
+index is ever uploaded before the assets it names. A run that dies between the
+assets and the index has published files nothing points at, which is invisible
+and self-corrects on the next run. The same run in the other order publishes an
+index naming files that 404, which is visible to every visitor and corrects only
+when someone notices. The index is one rsync of one file, which rsync writes to
+a temporary name and renames, so the viewer never reads half of one.
+
+Retraction is the same rule run backwards: the index without the object goes up
+first, and its directories are deleted after, so a run that dies in between
+leaves assets nothing references rather than an index entry that 404s. The
+object stays in `deployed.json` until its directories are gone, so the next
+run's retraction finishes the job.
+
+Nothing about this is enforced by a type or a return value, so
+`tests/test_web_deploy.py` asserts the recorded command order directly.
+
+**Why `deployed.json` is written after the uploads, not before.** The record is
+what stops an object being republished, so a record written first turns an upload
+that then failed into an object that is never retried. Written last, the failure
+mode is a redundant redeploy, which costs an rsync that transfers nothing.
+
+**Why the state file lives in project storage.** It is the diff input *and* the
+source the index is generated from, so losing it is not a missed record: the
+next run would publish an index holding only that run's objects. It therefore
+has to outlive scratch, which rules out the layout's shared dir. It lived in the
+website repo while the deploy also committed the viewer index there; once the
+web host began reading the catalog through a symlink, the repo left the deploy
+entirely, and keeping it for one file would have kept its push credentials too.
+
+It is not on the data host beside the catalog, where it could never drift from
+what is served, because everything under the catalog root is public through the
+web host's `data/` symlink.
+
+**Why the deploy regenerates the index instead of merging catalogs.** An earlier
+design had `preppy-merge-items` merging each new object into a local copy of the
+served catalog, which meant keeping that copy — the whole corpus — on scratch,
+and wanted an incremental mode added to preppy so a three-object delta did not
+re-copy it. Generating the index from `deployed.json` removes the copy and the
+preppy change at once: the job stages nothing, rsyncs each object straight out of
+its own dataset directory, and writes an index that is a pure function of the
+record. preppy's own merged `voyager/index.json` is not published at all; the
+viewer reads only the tree at the catalog root.
+
+**Why the UUID lookup is its own file.** A viewer that starts from the database
+holds an object's EduceLab UUID and needs the manifest published for it. Adding
+the UUID to `index.json`'s leaves would answer that only by walking the sidebar
+tree, and would change a schema the website documents and owns; a flat map at the
+catalog root answers it in one lookup and leaves the index alone.
+
+A UUID is assigned to a single object, so the map is one-to-one and a collision
+is refused before any upload: it means a dataset was built against the wrong
+sample, or an object was republished under a new id while the old one is still
+live. Either needs a person, and publishing one of the two would hide it.
+
+The UUID is the one the webify dataset recorded, which is the one its parents
+carried when they were processed. hercdb can later *replace* an artifact's UUID
+(its `REPLACES` chain), and the map is not rewritten when that happens — the
+deploy reads no database. A consumer resolving from hercdb should look up the
+artifact's whole chain, as hercdb's own dataset queries do, not only its current
+UUID.
+
+**Why `--delete` is scoped to an object's own directory.** preppy mints hashed
+asset names, so a rebuilt object's new files land beside the old ones and the old
+ones are never overwritten. Something has to collect them, and a per-object
+`--delete` does it at exactly the moment the new manifest goes up. Scoped, so a
+mistaken batch can damage only the objects in it; a `--delete` at the catalog
+root would treat every object not in this run as deleted.
+
+Retraction deletes with `ssh <host> rm -rf` on the object's two directories
+rather than an rsync `--delete` from an empty source, whose filter rules would
+make a mistake reach the whole of `voyager/`. The id is required to be one
+ordinary path component before anything runs. It assumes a shell on the data
+host, which `--rsync-path 'mkdir -p ... && rsync'` already does.
+
+**Why retraction is capped.** A retraction is recoverable — the datasets are
+still archived — but only by re-staging each object through Globus, so a wrong
+one is a catalog that stays dark for hours. The likely wrong one is not a typo
+but a work-list that came back short, which the job cannot tell from a real mass
+retraction. So past `--max-retract` it refuses, before any upload, and a person
+decides. The scheduled caller applies its own, list-aware guard; this one is
+what still holds when that caller has a bug or the run is by hand.
+
+The window this opens is one revalidation long: manifests and the index are served
+`no-cache` and assets `immutable`, so a client holding a manifest whose assets
+have just been collected re-fetches the manifest before the next asset. Widening
+it means `preppy --prune --prune-keep N` and dropping the per-object `--delete`.

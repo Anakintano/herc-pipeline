@@ -1,8 +1,10 @@
 # Herculaneum processing pipeline
 
 Submits and runs the cluster pipelines that turn raw PGS and spectral scans into
-published datasets. Five drivers submit; the `pipeline_*.py` scripts are what
-the Slurm jobs run.
+published datasets, and puts the finished web derivatives in front of the
+public. Five drivers submit; the `pipeline_*.py` scripts are what the Slurm jobs
+run, `pipeline_deploy.py` among them — it takes no submitter, since what it
+publishes is named on its command line.
 
 Design rationale, measurements and the history behind the defaults live in
 [`DECISIONS.md`](DECISIONS.md). Read it before changing a default.
@@ -217,6 +219,67 @@ Differences from the submitter's view:
 Exit codes: `0` found, `2` unknown P.Herc. or no selection, `1` connection/auth
 failure; with several numbers the worst wins. The fuzzy-match picker only opens on
 a terminal — piped or under `--json` it prints candidates and exits `2`.
+
+## Web deployment
+
+`pipeline_deploy.py` publishes finished Web datasets to the data host over
+rsync: each object's preppy catalog directory and JPEG ladder, then the
+regenerated catalog index and UUID lookup. The website never needs deploying for it — the web
+host symlinks the same catalog in as its `data/`, which the site's own rsync
+leaves alone.
+
+```shell
+python3 pipeline_deploy.py Processed/PHerc0010/Web/PHerc0010Cr01_webify_20260804_121458
+python3 pipeline_deploy.py <dataset> -n            # validate and diff only
+python3 pipeline_deploy.py <dataset> --force       # redeploy an unchanged one
+python3 pipeline_deploy.py --retract PHerc0010Cr01  # take a deployed object down
+python3 pipeline_deploy.py --retract-file ids.txt --max-retract 40   # a vetted mass retraction
+```
+
+It is handed the datasets to publish and reads no database: which object
+deserves publishing is a curation decision made elsewhere. Its inputs must
+already be staged on this cluster — an archived-and-reclaimed dataset needs a
+staging transfer first.
+
+The catalog root on the data host:
+
+```
+index.json                  the viewer's sidebar tree; manifests relative to here
+uuids.json                  EduceLab UUID -> {object, manifest}, for database lookups
+voyager/<object-id>/        manifest.json, hashed .glb variants, thumbnail
+jpg/<object-id>/            the JPEG ladder
+```
+
+**`uuids.json` links the catalog back to hercdb.** It maps each object's EduceLab
+UUID, read from the dataset's `sample` record, to its object id and manifest. A
+UUID names one object, so two published objects claiming the same one stop the
+run before anything is uploaded. An object whose record has no UUID is published
+but left out, with a warning.
+
+**The target lives in a `[deploy]` table** in
+`~/.config/educelab-hpc/clusters.toml` (`data_host`, `data_root`, optionally
+`state_dir` and `ssh_identity`; see the comment in `configs/clusters.toml`).
+Nothing ships, because a wrong host or root is an `rsync --delete` somewhere
+nobody is looking.
+
+**`<project_dir>/web-deploy/deployed.json` is the record of what is live.** It is
+the diff input and what the index is regenerated from, and it is written
+only after the uploads it describes succeed — so an interrupted run redeploys
+those objects next time rather than losing them. Project storage rather than
+scratch, since a purge would lose the record the next index is rebuilt from. A
+lock in the same directory keeps two runs from publishing over each other. If it
+is lost anyway, herc-website's `tools/build-catalog-index.py` rebuilds both
+catalog files from the webify outputs, in the same shapes.
+
+**The order of the uploads is the correctness argument** and is pinned by
+`tests/test_web_deploy.py`: object assets, then the index that names them, then
+the directories of any retracted objects. Each object's `--delete` is scoped to
+its own directory, which is what collects the previous generation's hashed
+assets when a rebuilt object replaces one. Retracting an object that isn't
+deployed is a no-op, so a repeated retraction is safe. More than
+`--max-retract` (default 10) deployed objects in one run is refused before
+anything happens, since a work-list that shrank by accident looks exactly like
+a mass retraction.
 
 ## Cut-down submitters
 
