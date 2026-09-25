@@ -12,8 +12,8 @@ recorded by hercdb as `Registered`) has to be staged, passed and recorded
 alongside them, and a trio is what the picker, the preflight and the hercdb
 record all have to agree on.
 
-Skipped when the pipeline extra isn't installed (CI installs only the copytool
-and test extras), since the modules under test import educelab-hpc and friends.
+Skipped when the pipeline extra isn't installed, since the modules under test
+import educelab-hpc and friends.
 """
 import logging
 from pathlib import Path

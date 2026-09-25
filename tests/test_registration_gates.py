@@ -22,8 +22,8 @@ Two rows carry most of the weight:
 `pipeline_registration` imports `educelab.hpc` at module scope, hence the
 `pipeline` marker -- and the module-level skip below, which the marker does not
 replace: `-m "not pipeline"` deselects *after* collection, and collection has
-already run this import. Without the guard the copytool CI job, which installs
-no pipeline extra, fails collection instead of deselecting.
+already run this import. Without the guard an environment without the pipeline
+extra fails collection instead of deselecting.
 """
 import json
 from pathlib import Path

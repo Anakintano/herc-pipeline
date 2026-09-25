@@ -21,8 +21,8 @@ test_spectral_submitter.py already pins it; what is re-tested here is only what
 this submitter passes into it -- the key sets, the uber-config tell (`spec`
 rather than `pgs`), and the recon-specific preflight.
 
-Skipped when the pipeline extra isn't installed (CI installs only the copytool
-and test extras), since the modules under test import educelab-hpc and friends.
+Skipped when the pipeline extra isn't installed, since the modules under test
+import educelab-hpc and friends.
 """
 import argparse
 import json

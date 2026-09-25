@@ -8,6 +8,22 @@ selection/orchestration code stays backend-agnostic. ``check``,
 ``initialize_pipeline``, ``initialize_process`` and ``update_process_status``
 record submitted pipelines and their progress.
 
+    check()                                   -> bool      connectivity / auth ok?
+    get_subdivisions(pherc)                   -> dict|None {pherc, cornici, pezzi}
+    get_all_datasets_for_pherc(pherc)         -> list[dict] artifacts w/ datasets
+    get_datasets_for_educelabid(uuid, ds_type)  -> list[dict]
+    resolve(name)                             -> list[dict] ranked [{displayName, score}]
+    get_unprocessed_datasets(proc_type)       -> list[dict] the work-list
+    get_ambiguous_datasets(proc_type)         -> list[dict] what it skips, and why
+    get_unprocessed_spectral_datasets()       -> list[dict] the SPEC work-list
+    get_ambiguous_spectral_datasets()         -> list[dict] what it skips, and why
+    get_pipeline_stages(pipeline_id)          -> list[dict]|None one pipeline's processes
+    initialize_pipeline(pipeline_id, artifact_uuid, datetime)        -> dict|None
+    initialize_process(pipeline_id, proc_type, input_dataset_paths,
+                       output_dataset_path, slurm_id, start_datetime) -> dict|None
+    update_process_status(pipeline_id, proc_type, status, end_datetime,
+                          notes=None)                                 -> dict|None
+
 Two constraints before extending it:
 
 * ``ds_type`` may only ever be a ``DatasetType`` whose name and value match.
@@ -22,6 +38,19 @@ Two constraints before extending it:
 * No read method takes hercdb's ``newest_completed`` flag: its server-side
   filter would hide exactly the incomplete records ``list_datasets.py`` is asked
   to explain.
+
+The work-list queries back unattended processing rather than an operator at a
+prompt: ``get_unprocessed_datasets(proc_type)`` is one row per artifact with its
+newest complete scan, minus anything already processed, and
+``get_ambiguous_datasets`` is what it declined to decide. ``proc_type`` is 'SPEC'
+or 'PGS'; both need hercdb >= 0.3.3 server-side on the client backend, see
+``_hercdb_compat``. The ``*_spectral_datasets`` pair predates that
+parameterization and stays on the 0.3.2 routes, so ``spectral_autoqueue.py``
+keeps working against an unupgraded server.
+
+``update_process_status``'s ``notes`` records *where* a stage split across
+several jobs failed. It is written only when given, so a job reporting without
+one cannot blank a note another just wrote.
 
 Selected with ``--backend {direct,client}``; ``client`` is the default so the
 login node needs no Neo4j credentials.
@@ -137,9 +166,48 @@ class DirectBackend:
             pipeline_id, proc_type, input_dataset_paths,
             output_dataset_path, slurm_id, start_datetime)
 
-    def update_process_status(self, pipeline_id, proc_type, status, end_datetime):
+    def update_process_status(self, pipeline_id, proc_type, status, end_datetime,
+                              notes=None):
         return self._db.update_process_status(
-            pipeline_id, proc_type, status, end_datetime)
+            pipeline_id, proc_type, status, end_datetime, notes=notes)
+
+    def get_unprocessed_datasets(self, proc_type):
+        return self._db.find_unprocessed_datasets(proc_type)
+
+    def get_ambiguous_datasets(self, proc_type):
+        return self._db.find_ambiguous_datasets(proc_type)
+
+    def get_pipelines(self):
+        # Routed through the summary query the REST layer uses rather than the
+        # cheaper find_pipelines(), so both backends hand callers records with
+        # the same keys -- the same reason get_pipeline_stages() renames below.
+        return self._db.get_all_pipeline_summaries()
+
+    def get_artifact(self, uuid):
+        # UUID -> {pherc, cornice, pezzo, ...}, or None when the UUID is not
+        # assigned to any artifact. The work-list for a processed-input pipeline
+        # starts from a pipeline's artifact rather than from a scan, so this is
+        # where its output directory name comes from.
+        return self._db.find_artifact_location_by_uuid(uuid)
+
+    # Kept on hercdb's own 0.3.2 methods rather than routed through the pair
+    # above, so the spectral surface works against either hercdb version --
+    # the same reason ClientBackend's stay on the 0.3.2 routes.
+
+    def get_unprocessed_spectral_datasets(self):
+        return self._db.find_unprocessed_spectral_datasets()
+
+    def get_ambiguous_spectral_datasets(self):
+        return self._db.find_ambiguous_spectral_datasets()
+
+    def get_pipeline_stages(self, pipeline_id):
+        # The DB layer calls this get_pipeline_status and names the key `stage`;
+        # the REST layer renames it to `proc_type`. Match the REST spelling here
+        # so the two backends hand callers the same records.
+        procs = self._db.get_pipeline_status(pipeline_id)
+        if procs is None:
+            return None
+        return [{**p, 'proc_type': p.pop('stage')} for p in procs]
 
 
 
@@ -205,11 +273,47 @@ class ClientBackend:
             input_dataset_paths, output_dataset_path, slurm_id, start_datetime,
             not_found_codes=(404, 400))
 
-    def update_process_status(self, pipeline_id, proc_type, status, end_datetime):
+    def update_process_status(self, pipeline_id, proc_type, status, end_datetime,
+                              notes=None):
         # process/pipeline not found (404) or bad status/proc_type (400) -> None
         return _not_found_as_none(
             self._client.update_process_status, pipeline_id, proc_type, status,
-            end_datetime, not_found_codes=(404, 400))
+            end_datetime, notes=notes, not_found_codes=(404, 400))
+
+    def get_unprocessed_datasets(self, proc_type):
+        # A 404 here would mean the *route* is missing (a pre-0.3.3 server), not
+        # an empty work-list -- an empty list is returned as 200 with []. So this
+        # deliberately does not map 404 to None: a stale server should raise
+        # rather than look like "nothing left to process".
+        return self._client.get_unprocessed_datasets(proc_type)
+
+    def get_ambiguous_datasets(self, proc_type):
+        return self._client.get_ambiguous_datasets(proc_type)
+
+    def get_pipelines(self):
+        # Every pipeline, with the artifact each runs FOR. Deliberately not
+        # 404-mapped: an empty database is a 200 with [], so a 404 here means the
+        # route is missing (a stale server) and should raise rather than read as
+        # "no pipelines" -- which would make every artifact look unstarted.
+        return self._client.get_pipelines()
+
+    def get_artifact(self, uuid):
+        # UUID not assigned to any artifact -> None, matching the direct backend.
+        return _not_found_as_none(self._client.get_artifact, uuid)
+
+    # The spectral pair keeps calling the client's own aliases, which are still
+    # on the literal /datasets/spectral/... routes -- so these work against a
+    # 0.3.2 server as well as a 0.3.3 one.
+
+    def get_unprocessed_spectral_datasets(self):
+        return self._client.get_unprocessed_spectral_datasets()
+
+    def get_ambiguous_spectral_datasets(self):
+        return self._client.get_ambiguous_spectral_datasets()
+
+    def get_pipeline_stages(self, pipeline_id):
+        # pipeline not found (or no processes recorded) -> None
+        return _not_found_as_none(self._client.get_pipeline_stages, pipeline_id)
 
 
 

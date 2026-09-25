@@ -23,6 +23,9 @@ from educelab.hpc.semver import get_version
 # directory convention over one. The educelab-hpc helpers (module, run, sbatch,
 # etc.) are imported directly from `educelab.hpc` by the scripts that use them.
 from cluster import ClusterProfile
+# One constant, for the raw-dataset pre-flight below. `metadata` imports nothing
+# from here (it is stdlib-only), so this direction stays acyclic.
+from metadata import METADATA_FILENAME
 
 SLURM_JOB_ID = os.environ.get('SLURM_JOB_ID', 'n/a')
 SLURM_NODE_NAME = os.environ.get('SLURMD_NODENAME', 'n/a')
@@ -139,6 +142,127 @@ def dataset_is_usable(ds) -> bool:
     return dataset_status(ds) == 'ok'
 
 
+# What `pipeline_spectral.py` needs to find *inside* a raw spectral dataset: it
+# reads Flattened/ for the normalize pass, globs the IR wavelengths out of it for
+# the four enhancement passes, and copies the RGB composite out of Processed/.
+# Named here rather than spelled inline so the pre-flight below and the stage
+# script cannot drift apart about which directories those are.
+REL_SPEC_FLATTENED_DIR = Path('Flattened')
+REL_SPEC_RGB_DIR = Path('Processed')
+SPEC_RGB_GLOB = '*_PSC.tif'
+
+
+def spectral_input_problem(dataset_dir, ir_globs) -> Optional[str]:
+    """Why `dataset_dir` can't drive pipeline_spectral.py, or None if it can.
+
+    The companion to `dataset_is_usable()`: that one reports what *hercdb* knows
+    about a dataset (its `complete` flag and whether it has a path), which says
+    nothing about what is actually inside the directory. This one reads the
+    directory, so it can only be asked once the data has been staged to the
+    cluster -- not at submission time.
+
+    Worth having because the stage script's RGB lookup is its **last** step: a
+    dataset missing the composite runs the normalize pass and all four
+    enhancement passes before exiting 1. Asking up front turns ten minutes of
+    wasted allocation into a one-second exit that names the reason -- which
+    matters once nothing is watching each run.
+
+    Returns the first problem found as one human-readable line, suitable for a
+    log and for the hercdb `notes` field. First rather than all of them: the
+    fixes differ per case, and an operator repairs the dataset and re-runs either
+    way.
+
+    `ir_globs` is a parameter, not an import, so this module stays free of any
+    dependency on a stage script -- the wavelength list belongs to
+    pipeline_spectral.py (its `IR_INPUT_GLOBS`), which is also what makes this
+    reusable for any caller that wants to pre-flight a dataset.
+
+    Deliberately does **not** treat more than one RGB match as a problem.
+    pipeline_spectral.py logs an error and proceeds with the first, and turning
+    that into a hard failure is a separate decision from adding this check.
+    """
+    dataset_dir = Path(dataset_dir)
+
+    flattened = dataset_dir / REL_SPEC_FLATTENED_DIR
+    if not flattened.is_dir():
+        return f'no {REL_SPEC_FLATTENED_DIR}/ directory in {dataset_dir}'
+    if not any(flattened.iterdir()):
+        return f'{flattened} is empty'
+    # The normalize pass reads the whole directory, but the enhancement passes
+    # glob these specific wavelengths; a Flattened/ full of the wrong files
+    # fails four passes in rather than here.
+    if not any(True for g in ir_globs for _ in flattened.glob(g)):
+        return (f'no file in {flattened} matches the IR wavelength pattern(s) '
+                f'{", ".join(ir_globs)}')
+
+    rgb_dir = dataset_dir / REL_SPEC_RGB_DIR
+    if not rgb_dir.is_dir():
+        return (f'no {REL_SPEC_RGB_DIR}/ directory in {dataset_dir} '
+                f'(source of the RGB composite)')
+    if next(iter(rgb_dir.glob(SPEC_RGB_GLOB)), None) is None:
+        return f'no {SPEC_RGB_GLOB} RGB composite in {rgb_dir}'
+
+    # The stage script records its parent in the output's metadata, and
+    # `metadata.read_parent_metadata()` *raises* when this is absent rather than
+    # degrading -- one line after the working directory is created, so without
+    # this the failure is an unhandled traceback plus a stray working dir. A raw
+    # daily missing it was probably never registered by the acquisition-side
+    # tooling (datasets/gen_spectral_metadata.py), which is a data-repair job
+    # rather than a pipeline bug, so say so plainly.
+    if not (dataset_dir / METADATA_FILENAME).is_file():
+        return f'no {METADATA_FILENAME} in {dataset_dir}'
+
+    return None
+
+
+def pgs_input_problem(dataset_dir, raw_globs) -> Optional[str]:
+    """Why `dataset_dir` can't drive pipeline_recon.py, or None if it can.
+
+    The recon counterpart to `spectral_input_problem()`, with the same contract:
+    read the staged directory, return the first problem as one human-readable
+    line suitable for a log and for the hercdb `notes` field, or None. Like that
+    one, it can only be asked once the data is on the cluster -- not at
+    submission time.
+
+    Both of its checks catch a failure that costs real allocation today. A
+    dataset with no `metadata.json` reaches `metadata.read_parent_metadata()`,
+    which *raises* rather than degrading, from `begin_stage()` one line after the
+    working directory is created: unattended that is an unhandled traceback, a
+    stray working directory, and a `notes` field reading `FileNotFoundError: ...`
+    that looks like a pipeline bug rather than the data-repair job it is. A
+    dataset with no raw images pays for a whole `pgs-convert` run first.
+
+    `raw_globs` is a parameter rather than an import for the same reason
+    `spectral_input_problem`'s is: it keeps this module free of any dependency on
+    a stage script, and it lets a caller whose raws sit in subdirectories pass a
+    recursive pattern.
+
+    Deliberately does **not** catch the expensive case. `--mvg-autoscale` fails
+    inside pgs-recon roughly 25 minutes into `calibrate` when it cannot find its
+    sample square -- after conversion, features, matches and SfM -- and that is
+    not checkable from out here. Until pgs-recon grows a cheap standalone
+    detection pass, such a dataset is diagnosable only because `report_stage`'s
+    `label=` names which job died.
+    """
+    dataset_dir = Path(dataset_dir)
+
+    # Checked separately from the metadata file below so the commonest
+    # unattended case -- a staging transfer that never ran -- says exactly that,
+    # rather than blaming a missing metadata.json inside a directory that is not
+    # there to hold one.
+    if not dataset_dir.is_dir():
+        return f'no such dataset directory: {dataset_dir}'
+
+    if not (dataset_dir / METADATA_FILENAME).is_file():
+        return f'no {METADATA_FILENAME} in {dataset_dir}'
+
+    if not any(True for g in raw_globs for _ in dataset_dir.glob(g)):
+        return (f'no file in {dataset_dir} matches the raw image pattern(s) '
+                f'{", ".join(raw_globs)}')
+
+    return None
+
+
 class UberStage(NamedTuple):
     """One stage of the full pipeline, as the submitters and editor see it."""
     key: str        # the config['stages'] key
@@ -184,6 +308,9 @@ STAGE_RESOURCES = {
     'reg': {'time': '02:00:00', 'cpus': 16},
     'webify': {'time': '00:30:00', 'cpus': 16},
     'archive': {'time': '00:20:00'},
+    # Read by autoqueue.reclaim(), which queues pipeline_cleanup.py on its own
+    # schedule rather than as a stage of any pipeline.
+    'cleanup': {'time': '00:20:00'},
 }
 
 

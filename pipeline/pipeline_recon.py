@@ -32,7 +32,8 @@ slurm.add_cwd_to_path()
 from cluster import load_profile
 from common import (Layout, PROCESSED_TYPE_PGS,
                     SLURM_JOB_ID, SLURM_NODE_NAME, UBER_JOB_ID,
-                    PEAK_RSS, setup_logging, log_container, log_gpu_context,
+                    PEAK_RSS, pgs_input_problem, setup_logging, log_container,
+                    log_gpu_context,
                     resolve_container, resolve_overlay, run_container,
                     rss_str, step, publish as publish_dataset)
 import metadata as pipeline_meta
@@ -183,6 +184,14 @@ IR940_CONVERT_ARGS = [
     ':0.671,0.926:0.78,0.953:0.89,0.972:1,0.99',
 ]
 
+# What a raw PGS dataset holds, for `common.pgs_input_problem()`. A daily is a
+# flat directory of `<dataset>_<nnn>_<nnnnn>_<nn>.tif` beside its
+# `metadata.json`, so there is nothing below the top level to recurse into.
+# Only `pgs-convert` reads these, discovering them itself from `-i` and
+# selecting among them with `--filter-cap`; this glob exists purely to answer
+# "is there anything here to convert" before paying for a run to find out.
+RAW_INPUT_GLOBS = ('*.tif',)
+
 # Colormapped 8bpc derivative of the depth map, rendered by pgs-depth-preview.
 # The depth TIFF ships at full bit depth as the measurement artifact; this PNG
 # exists so relief can be eyeballed without opening the TIFF in an analysis
@@ -236,8 +245,8 @@ class ReconStage(NamedTuple):
 
     `pgs_stages` is the contiguous span of pgs-recon stages the job owns, from
     which its --from/--to are resolved against the pipeline shape. The resource
-    fields size the job: `refine` is both the memory hog and a CUDA consumer,
-    which is why it is not grouped with `reconstruct`.
+    fields size the job: `reconstruct` and `refine` are the two memory hogs and
+    `refine` is also the long CUDA stage, which is why they are separate jobs.
     """
     name: str
     pgs_stages: Tuple[str, ...]
@@ -2448,6 +2457,22 @@ def main(args=None):
     log_container(logger, 'registration-toolkit', job.rt_container,
                   job.rt_overlay)
 
+    # Pre-flight the staged dataset before anything is created or any container
+    # runs. Only the first stage reads `dataset_dir` -- the rest work out of the
+    # working directory -- so asking later would reject a chain that is already
+    # past the point where the answer matters. Placed after the logging above so
+    # the failure carries its job context, and before begin_stage()'s mkdir so a
+    # rejected dataset leaves no working directory behind.
+    if args.stage in (None, FIRST_STAGE):
+        problem = pgs_input_problem(job.dataset_dir, RAW_INPUT_GLOBS)
+        if problem is not None:
+            # Exiting with the message rather than a bare 1 puts the reason in
+            # the hercdb note as well as the log: report_stage records a string
+            # exit code verbatim, so the DB says *why* this dataset was rejected
+            # without anyone opening the log.
+            logger.error(f'unusable input dataset: {problem}')
+            sys.exit(f'unusable input dataset: {problem}')
+
     # load apptainer
     logger.info('loading apptainer')
     module('load', *_PROFILE.apptainer_modules)
@@ -2501,5 +2526,12 @@ if __name__ == '__main__':
     # Only the stage that publishes the dataset may report the PGS process
     # complete; an earlier stage reporting it would mark the whole
     # reconstruction done with hours of work still to run.
-    with report_stage('PGS', final=_args.stage in (None, FINAL_STAGE)):
+    #
+    # `label` is which job of the stage this is, recorded in the Process notes on
+    # failure -- the same role `staging`/`archive` play for the transfers. Without
+    # it a five-job chain records `exited 137` and nothing saying whether that was
+    # calibrate or refine, which is the only signal an unattended dispatcher has
+    # for a parked dataset. A whole-pipeline run (no --stage) is labelled `recon`.
+    with report_stage('PGS', final=_args.stage in (None, FINAL_STAGE),
+                      label=_args.stage or 'recon'):
         main(_args)

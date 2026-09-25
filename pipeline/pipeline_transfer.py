@@ -8,6 +8,7 @@ import argparse
 import json
 import logging
 import sys
+import time
 from datetime import datetime as dt, timezone as tz
 from pathlib import PurePosixPath
 
@@ -18,6 +19,31 @@ from educelab.hpc.slurm import add_cwd_to_path
 # add cwd to path so the local cluster/common modules import under slurm
 add_cwd_to_path()
 from common import setup_logging
+
+
+LOGIN_ATTEMPTS = 3
+LOGIN_RETRY_WAIT = 30
+
+
+def _login_with_retry(uuids, logger):
+    """`login()`, retried past a transient endpoint probe failure.
+
+    `login()` checks each endpoint with `operation_ls('/')`, so a data transfer
+    node that does not answer fails the job in seconds. That is worst for the
+    archive job, which runs *after* the reconstruction it archives: unretried,
+    a timeout there marks the process failed and the dispatcher re-queues ~90
+    core-hours of finished work. Only 5xx is retried; a 4xx is a consent or
+    permission problem that will not improve.
+    """
+    for attempt in range(1, LOGIN_ATTEMPTS + 1):
+        try:
+            return login(uuids)
+        except globus_sdk.TransferAPIError as e:
+            if attempt == LOGIN_ATTEMPTS or e.http_status < 500:
+                raise
+            logger.warning(f'endpoint probe failed ({e.code}), retrying in '
+                           f'{LOGIN_RETRY_WAIT}s [{attempt}/{LOGIN_ATTEMPTS}]')
+            time.sleep(LOGIN_RETRY_WAIT)
 
 
 def _is_exists_error(e: globus_sdk.TransferAPIError) -> bool:
@@ -83,6 +109,17 @@ def main():
                         choices=config.endpoint_names(),
                         help='Recognized name of Globus endpoint')
     parser.add_argument('--label')
+    # Status reporting is opt-in, and off by default, because this script serves
+    # every pipeline that moves data. The uber submitter's transfers are not part
+    # of any one proc_type and must keep reporting nothing; the spectral
+    # pipeline's staging and archive jobs *are* two thirds of its SPEC stage, and
+    # pass these so a failure in either says which one it was.
+    parser.add_argument('--report-proc-type', default=None,
+                        help='hercdb Process type this transfer is part of '
+                             '(e.g. SPEC). Enables failure reporting.')
+    parser.add_argument('--report-label', default=None,
+                        help='Which job of that stage this is (e.g. staging, '
+                             'archive), recorded in the Process notes.')
     parser.add_argument('--log-level',
                         choices=['DEBUG', 'INFO', 'WARNING', 'ERROR',
                                  'CRITICAL'], type=str.upper, default='INFO')
@@ -91,6 +128,20 @@ def main():
     # set up logging
     setup_logging(args.log_level, exclude=['globus_sdk'])
     logger = logging.getLogger('pipeline-transfer')
+
+    if args.report_proc_type is None:
+        _transfer(args, logger)
+        return
+    # final=False: a transfer is never the job that completes a proc_type, so it
+    # reports failure only. See hercdb_status's module docstring.
+    from hercdb_status import report_stage
+    with report_stage(args.report_proc_type, final=False,
+                      label=args.report_label):
+        _transfer(args, logger)
+
+
+def _transfer(args, logger):
+    """Run one Globus transfer to completion, or exit nonzero."""
 
     # get endpoint config (uuid and optional basedir)
     src = config.get_endpoint(args.source_endpoint)
@@ -104,7 +155,7 @@ def main():
     uuids = [src['uuid'], dst['uuid']]
     logger.debug(f'logging in to Globus endpoints: {", ".join(uuids)}')
     try:
-        tc = login(uuids)
+        tc = _login_with_retry(uuids, logger)
     except RuntimeError:
         logger.exception('failed to login to database')
         sys.exit(1)
@@ -112,13 +163,12 @@ def main():
     now_str = dt.now(tz=tz.utc).strftime('%m/%d/%Y, %H:%M:%S')
     label = args.label or f'Pipeline transfer ({now_str})'
     logger.info(f'building transfer task: {label}')
-    # sync_level 'mtime' (L2): skip an item whose destination copy is not older
-    # than the source. Reruns of a job that already transferred are then cheap,
-    # and a re-staged dataset still copies because the new files are newer.
+    # sync_level='checksum': skips bytes already on scratch, and still repairs
+    # a file a died-partway transfer left truncated, which 'mtime' would skip.
     tx = globus_sdk.TransferData(source_endpoint=src['uuid'],
                                  destination_endpoint=dst['uuid'],
                                  label=label, notify_on_succeeded=False,
-                                 sync_level='mtime')
+                                 sync_level='checksum')
 
     dst_dirs = []
     for d in args.path:

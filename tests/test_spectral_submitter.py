@@ -18,8 +18,8 @@ preflight's uber rejection must not break -- that rejection lives in the loader
 layer precisely so `queue_pipeline()` keeps running the spectral third of an uber
 config the way the tests below say it does.
 
-Skipped when the pipeline extra isn't installed (CI installs only the copytool
-and test extras), since the modules under test import educelab-hpc and friends.
+Skipped when the pipeline extra isn't installed, since the modules under test
+import educelab-hpc and friends.
 """
 import json
 import sys

@@ -1274,16 +1274,74 @@ def _job_args(uber_job_id, name, alloc, log_dir, mail=True):
     return args
 
 
-def _transfer_args(src, dst, label, paths):
-    """A pipeline_transfer.py invocation, for a staging or an archive job."""
+def _transfer_args(src, dst, label, paths, proc_type=None, report_label=None):
+    """A pipeline_transfer.py invocation, for a staging or an archive job.
+
+    `proc_type`/`report_label` opt this transfer into hercdb failure reporting as
+    one job of a larger stage. Omitted here by default: this submitter's
+    transfers are not part of any single proc_type, so they report nothing, as
+    before. The spectral submitter passes them because its staging and archive
+    jobs *are* two thirds of its SPEC stage.
+    """
     return [
         'pipeline_transfer.py',
         '-s', src,
         '-d', dst,
         '--label', label,
         '--log-level', 'debug',
+        *(['--report-proc-type', proc_type] if proc_type else []),
+        *(['--report-label', report_label] if report_label else []),
         *(str(p) for p in paths),
     ]
+
+
+# What a sentinel writes when nothing else did. A hard kill -- OOM, timeout,
+# scancel, node failure -- terminates a job without running any Python, so no
+# stage reports and the Process would otherwise sit at `submitted` forever.
+HARD_KILL_NOTE = ('no stage reported a failure; probable hard kill (OOM, '
+                  'timeout, scancel or node failure) -- see slurm logs')
+
+
+def submit_failure_sentinel(submit, uber_job_id, proc_type, deps, cpu_job_args,
+                            log_dir, name=None, notes=None,
+                            if_unreported=False):
+    """Queue the job that records `proc_type` failed when no stage survived to.
+
+    `deps` are the jobs it watches: `afternotok` on all of them separated by `?`
+    (OR), so it fires when any one fails, including a job cancelled because its
+    dependency never ran. Returns None -- queueing nothing -- when every dep is
+    None, so a pipeline with all its stages disabled leaves no orphan sentinel.
+
+    `name` is the job-name suffix and defaults to `<proc_type>-failed`. It is a
+    parameter because a sentinel is named for what it *covers*, not for the
+    proc_type it reports: `spec-failed` and `pgs-failed` span a whole stage,
+    both transfers included, while `submit_recon_chain`'s spans only the recon
+    jobs -- the uber submitter's transfers report no proc_type at all -- so that
+    one stays `recon-failed`.
+
+    `if_unreported` is what stops it overwriting a note a job did manage to
+    write: it runs last, so an unconditional write would replace
+    "archive: transfer failed" with its own generic text.
+
+    --kill-on-invalid-dep=yes deletes it once the pipeline succeeds and the
+    dependency can no longer be satisfied; SLURM reports that under
+    INVALID_DEPEND, which is deliberately not in --mail-type, so a clean run
+    stays quiet. This is also the one job of a pipeline that carries
+    --mail-type: the stage jobs are silent so a failure sends one mail.
+    """
+    deps = list(deps)
+    if not any(i is not None for i in deps):
+        return None
+    return submit([
+        *_job_args(uber_job_id, name or f'{proc_type.lower()}-failed',
+                   cpu_job_args, log_dir),
+        *_dependency('afternotok', deps, separator='?'),
+        '--kill-on-invalid-dep=yes',
+        '--time=00:05:00',
+        'hercdb_status.py', proc_type, 'failed',
+        *(['--if-unreported'] if if_unreported else []),
+        *(['--notes', notes] if notes else []),
+    ])
 
 
 class StageQueue:
@@ -1317,8 +1375,9 @@ class StageQueue:
     def stage(self, name, label, cmd, deps=(), enabled=True, out_name=''):
         """Queue one stage job and print its row of the plan table.
 
-        `name` is both the job-name suffix and the key into `common.STAGE_RESOURCES`, so
-        a stage's wall time and CPU count come from the table rather than this call site.
+        `name` is both the job-name suffix and the key into `common.STAGE_RESOURCES`,
+        so a stage's wall time, CPU count and memory come from the table rather than
+        this call site.
 
         A disabled stage queues nothing and prints a blank id, which is how the table
         shows that the dataset on that row is being reused rather than produced. `deps`
@@ -1333,6 +1392,14 @@ class StageQueue:
                 *_job_args(self.uber_job_id, name, self.cpu_job_args,
                            self.log_dir),
                 *_dependency('afterok', deps),
+                # Without this a stage whose upstream failed sits PENDING with
+                # DependencyNeverSatisfied indefinitely (this site does not set
+                # kill_invalid_depend globally). Harmless interactively -- an
+                # operator notices and cancels -- but unattended those zombies
+                # accumulate, and anything counting `uber-*` jobs in squeue to
+                # decide how much is in flight would fill its quota with them and
+                # quietly stop submitting.
+                '--kill-on-invalid-dep=yes',
                 *([f'--cpus-per-task={cpus}'] if cpus else []),
                 f'--time={res["time"]}',
                 *cmd,
@@ -1341,9 +1408,30 @@ class StageQueue:
         return job_id
 
 
+def print_recon_plan(plan, stage_ids, out_name, use_gpu):
+    """Print one plan-table row per recon stage job.
+
+    `submit_recon_chain` deliberately prints nothing -- it is given a `submit`
+    callable and has no opinion about the table -- so every caller that queues a
+    chain needs these rows. Shared rather than copied so the column widths stay
+    the same as `StageQueue.stage`'s, which is what makes the table a table.
+
+    Only the last stage names the dataset, because it is the one that publishes
+    it. The sentinel row is the caller's to print: what it covers, and therefore
+    what it should be labelled, differs between callers.
+    """
+    g = ' [G]' if use_gpu else ''
+    final_stage = plan[-1][0].name
+    for stage, _first, _last in plan:
+        gpu_tag = g if stage.gpu else ''
+        label = f'3D reconstruction [{stage.name}]{gpu_tag}'
+        name = out_name if stage.name == final_stage else ''
+        print(f'{stage_ids[stage.name]: <10}{label: <32}{name}')
+
+
 def submit_recon_chain(submit, uber_job_id, plan, recon_args, upstream_deps,
-                       cpu_job_args, gpu_job_args, log_dir):
-    """Queue one recon job per stage, chained, plus a failure sentinel.
+                       cpu_job_args, gpu_job_args, log_dir, sentinel=True):
+    """Queue one recon job per stage, chained, plus a failure sentinel by default.
 
     `submit` takes an sbatch argument list and returns the new job's id, so the
     caller owns dry-run handling and the job-id log. `plan` comes from
@@ -1352,6 +1440,14 @@ def submit_recon_chain(submit, uber_job_id, plan, recon_args, upstream_deps,
 
     Returns `(stage_ids, sentinel_id)`. The last stage's id is the one downstream
     stages depend on: it is the job that publishes the dataset.
+
+    `sentinel=False` returns `(stage_ids, None)` and queues no sentinel, for a
+    caller whose PGS stage is wider than this chain. A recon-only submitter's
+    staging and archive transfers *do* report PGS, so all of its jobs are one
+    stage and only a sentinel covering every one of them closes the hard-kill
+    hole -- but this function cannot queue that sentinel, because the archive
+    job is queued after it returns. Such a caller suppresses this one and calls
+    `submit_failure_sentinel` itself once it has all the ids.
     """
     stage_ids = {}
     deps = list(upstream_deps)
@@ -1361,6 +1457,11 @@ def submit_recon_chain(submit, uber_job_id, plan, recon_args, upstream_deps,
             *_job_args(uber_job_id, f'recon-{stage.name}', alloc, log_dir,
                        mail=False),
             *_dependency('afterok', deps),
+            # Same reason as StageQueue.stage: without it a stage whose upstream
+            # failed sits PENDING with DependencyNeverSatisfied indefinitely. One
+            # failed chain strands up to four of these, so unattended they
+            # accumulate faster here than anywhere else.
+            '--kill-on-invalid-dep=yes',
             f'--cpus-per-task={stage.cpus}',
             f'--mem={stage.mem}',
             f'--time={stage.time}',
@@ -1375,18 +1476,16 @@ def submit_recon_chain(submit, uber_job_id, plan, recon_args, upstream_deps,
     # Python again), and every job after it is cancelled for
     # DependencyNeverSatisfied -- so without this, a failed reconstruction
     # leaves its hercdb Process at `submitted` forever and nobody is mailed.
-    # --kill-on-invalid-dep makes the sentinel delete itself once the chain
-    # succeeds and its afternotok dependencies can no longer be satisfied;
-    # SLURM notifies about that case under INVALID_DEPEND, which is deliberately
-    # not requested here, so a successful pipeline stays quiet. The stage jobs
-    # carry no --mail-type of their own: the sentinel is the one failure mail.
-    sentinel_id = submit([
-        *_job_args(uber_job_id, 'recon-failed', cpu_job_args, log_dir),
-        *_dependency('afternotok', stage_ids.values(), separator='?'),
-        '--kill-on-invalid-dep=yes',
-        '--time=00:05:00',
-        'hercdb_status.py', 'PGS', 'failed',
-    ])
+    #
+    # Named `recon-failed` rather than `pgs-failed` because it covers only these
+    # jobs: this caller's transfers report no proc_type (see _transfer_args), so
+    # they are not part of the PGS stage the way a stage submitter's are.
+    sentinel_id = None
+    if sentinel:
+        sentinel_id = submit_failure_sentinel(
+            submit, uber_job_id, 'PGS', stage_ids.values(), cpu_job_args,
+            log_dir, name='recon-failed', notes=HARD_KILL_NOTE,
+            if_unreported=True)
     return stage_ids, sentinel_id
 
 
@@ -1606,7 +1705,7 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
 
     tx_id = queue.stage(
         'stage', 'Staging transfer',
-        _transfer_args(profile.archive_endpoint, profile.cluster_endpoint,
+        _transfer_args(profile.stage_endpoint, profile.cluster_endpoint,
                        f'Data staging ({uber_job_id})', data_paths),
         enabled=run_staging)
 
@@ -1638,11 +1737,7 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
         final_stage = recon_plan[-1][0].name
         pgs_id = stage_ids[final_stage]
 
-        for stage, _first, _last in recon_plan:
-            gpu_tag = g if stage.gpu else ''
-            label = f'3D reconstruction [{stage.name}]{gpu_tag}'
-            name = pgs_out_path.name if stage.name == final_stage else ''
-            print(f'{stage_ids[stage.name]: <10}{label: <32}{name}')
+        print_recon_plan(recon_plan, stage_ids, pgs_out_path.name, use_gpu)
         print(f'{sentinel_id: <10}{"3D reconstruction [failed]": <32}')
     else:
         print(f'{"": <10}{f"3D reconstruction{g}": <32}{pgs_out_path.name}')

@@ -17,8 +17,8 @@ python3 -m pip install -r requirements_pipeline.txt   # in project root
 All three EduceLab dependencies come from PyPI, so the requirements file is all
 you need. Two constraints matter:
 
-- **`educelab-hercdb`** is pinned to `==0.3.0`, with `_hercdb_compat.py`
-  independently requiring `>=0.3.0,<0.4` at runtime. If you see that error the
+- **`educelab-hercdb`** must be `>=0.3.3,<0.4`, with `_hercdb_compat.py`
+  independently requiring the same range at runtime. If you see that error the
   venv is stale — reinstall from `requirements_pipeline.txt`.
 - **`educelab-hpc`** must be `>=0.2.2`, which reads `$LMOD_CMD` to find `lmod`
   instead of assuming LCC's OpenHPC path (see section 3).
@@ -108,9 +108,12 @@ Three cluster-specific things that are easy to miss:
   status reporting fails *silently* — it is deliberately best-effort, so the stage
   still succeeds and only logs a warning, and processes sit at `submitted` forever.
   **Verify this on a real run, not a dry run.**
-- **The server must be on hercdb 0.3.0 too.** With the `client` backend the version
-  that serves requests is the server's; the local pin and the compat guard govern
-  only `direct`.
+- **The server must be on hercdb 0.3.3 too.** With the `client` backend the
+  version that serves requests is the server's; the local requirement and the
+  compat guard govern only what this environment can ask for. An older server
+  404s the work-list queries and silently drops the `notes` field rather than
+  rejecting it — check for a `notes` key in a `GET /pipelines/{id}/stages`
+  response to confirm the deployment.
 
 ## 5. Globus
 

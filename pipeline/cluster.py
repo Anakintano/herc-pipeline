@@ -138,7 +138,8 @@ class ClusterProfile:
     configs_dir: Path                     # override, else <project_dir>/herc-configs
     overlay_dir: Path                     # override, else the job's working dir
     cluster_endpoint: str
-    archive_endpoint: str
+    archive_endpoint: str                 # where the archive job writes
+    stage_endpoint: str                   # where staging reads; defaults to it
 
 
 def _project_subdir(profile: dict, key: str, project_dir: Path,
@@ -163,6 +164,7 @@ def load_profile(name: Optional[str] = None) -> ClusterProfile:
     """
     cluster, profile = _resolve(name)
     project_dir = _expand(profile['project_dir'])
+    archive_ep = profile.get('archive_endpoint', DEFAULT_ARCHIVE_ENDPOINT)
     return ClusterProfile(
         name=cluster,
         scratch_dir=_expand(profile['scratch_dir']),
@@ -185,8 +187,11 @@ def load_profile(name: Optional[str] = None) -> ClusterProfile:
                      if profile.get('overlay_dir') else Path()),
         cluster_endpoint=profile.get('cluster_endpoint',
                                      DEFAULT_CLUSTER_ENDPOINT),
-        archive_endpoint=profile.get('archive_endpoint',
-                                     DEFAULT_ARCHIVE_ENDPOINT),
+        archive_endpoint=archive_ep,
+        # One collection serves both directions in production. A sandbox that
+        # only receives output sets this back to the real archive, or staging
+        # goes looking for raw data in an empty tree.
+        stage_endpoint=profile.get('stage_endpoint', archive_ep),
     )
 
 

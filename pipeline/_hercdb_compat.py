@@ -21,7 +21,12 @@ from packaging.specifiers import SpecifierSet
 # backoff + per-request timeouts that ride over the nightly Neo4j offline-backup
 # window (during which the server now returns 503 instead of a misleading 404),
 # so the stage jobs that report their outcome back to hercdb survive a backup or
-# restart instead of failing. 0.3.4 exposes pipeline outputs as dataset types
+# restart instead of failing. 0.3.2 adds the spectral work-list queries the
+# autoqueue dispatcher is built on and the `notes` field that records *where* a
+# multi-job stage failed; 0.3.3 parameterizes those queries by proc_type, which
+# is what gives PGS a work-list at all -- on an older install the route 404s and
+# `find_unprocessed_datasets` does not exist. 0.3.4 exposes pipeline outputs as
+# dataset types
 # (PGSProcessed/SpectralProcessed/Registered/WebProcessed) and gives them the
 # `complete` flag common.dataset_is_usable() gates on -- without both, the
 # registration and webify submitters' pickers ask for a type the server rejects,

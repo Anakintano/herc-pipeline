@@ -26,8 +26,10 @@
 #
 # Globus collections: `cluster_endpoint` is the collection over this cluster's
 # scratch filesystem, so a new cluster generally means a new value; the shared
-# `archive_endpoint` defaults to "herc-archive". Both are optional and fall back
-# to the defaults in cluster.py.
+# `archive_endpoint` defaults to "herc-archive". `stage_endpoint` is where
+# staging reads inputs from and defaults to `archive_endpoint` -- set it only
+# for a sandbox that archives somewhere other than where it reads. All optional,
+# falling back to the defaults in cluster.py.
 
 active = "lcc"
 
@@ -59,8 +61,8 @@ apptainer_modules = ["ccs/singularity"]
 [clusters.ecc]
 scratch_dir       = "$PSCRATCH/cpa232_pherc"
 project_dir       = "$PROJECT/director_educelabstaff"
-cpu_account       = "goe_cpa232_pherc"
-gpu_account       = "goe_cpa232_pherc"
+cpu_account       = "goe_director_educelabstaff"
+gpu_account       = "goe_director_educelabstaff"
 cpu_partition     = "H4V80_ICE64M512_L"
 gpu_partition     = "H4V80_ICE64M512_L"
 gpu_gres          = "h100:1"

@@ -7,8 +7,8 @@ chain dies hours in -- a stage job asking pgs-recon for a range that isn't part
 of the pipeline, or a dependency that lets a stage start before its inputs
 exist.
 
-Skipped when the pipeline extra isn't installed (CI installs only the copytool
-and test extras), since the modules under test import educelab-hpc and friends.
+Skipped when the pipeline extra isn't installed, since the modules under test
+import educelab-hpc and friends.
 """
 import argparse
 import json
@@ -1514,7 +1514,25 @@ def test_sentinel_fires_if_any_stage_fails_and_deletes_itself_otherwise():
     assert f'--dependency={expected}' in args
     assert '--kill-on-invalid-dep=yes' in args
     # It exists to post the failure nothing else survived to post.
-    assert args[-3:] == ['hercdb_status.py', 'PGS', 'failed']
+    i = args.index('hercdb_status.py')
+    assert args[i:i + 3] == ['hercdb_status.py', 'PGS', 'failed']
+    # ...but not to overwrite one a stage did survive to post. Now that the
+    # recon stages record which of them failed (pipeline_recon's `label=`),
+    # there is a specific note here worth protecting.
+    assert '--if-unreported' in args
+    assert 'hard kill' in args[args.index('--notes') + 1]
+
+
+def test_the_chain_can_leave_the_sentinel_to_its_caller():
+    # A recon-only submitter's staging and archive transfers report PGS too, so
+    # its stage is wider than this chain and its sentinel has to cover jobs that
+    # do not exist yet when this returns.
+    fake, stage_ids, sentinel = submit_chain(sentinel=False)
+    assert sentinel is None
+    assert list(stage_ids) == list(pipeline_recon.RECON_STAGE_NAMES)
+    assert len(fake.calls) == len(pipeline_recon.RECON_STAGES)
+    assert not [a for args in fake.calls for a in args
+                if a.startswith('--job-name=uber-test-recon-failed')]
 
 
 def test_every_job_carries_the_uber_job_id():

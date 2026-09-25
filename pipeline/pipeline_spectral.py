@@ -20,9 +20,11 @@ from educelab.hpc.slurm import add_cwd_to_path
 add_cwd_to_path()
 from cluster import load_profile
 from common import (Layout, PROCESSED_TYPE_SPEC,
+                    REL_SPEC_FLATTENED_DIR, REL_SPEC_RGB_DIR, SPEC_RGB_GLOB,
                     SLURM_JOB_ID, SLURM_NODE_NAME, UBER_JOB_ID,
                     setup_logging, log_container, resolve_container,
-                    resolve_overlay, run_container, step,
+                    resolve_overlay, run_container, spectral_input_problem,
+                    step,
                     publish as publish_dataset)
 import metadata as pipeline_meta
 
@@ -163,6 +165,22 @@ def main():
     logger.info(f'node: {SLURM_NODE_NAME}, slurm job id: {SLURM_JOB_ID}')
     log_container(logger, 'spectral-analysis', spec_container, spec_overlay)
 
+    # Pre-flight the staged dataset's internal layout before anything is created
+    # or any container runs. The RGB lookup below is this job's *last* step, so
+    # without this a dataset missing the composite -- or with an empty or
+    # unexpected Flattened/ -- pays for the normalize pass and all four
+    # enhancement passes before exiting 1. Placed after the logging above so the
+    # failure has its job context, and before the first mkdir so a rejected
+    # dataset leaves nothing behind to clean up.
+    problem = spectral_input_problem(dataset_dir, IR_INPUT_GLOBS)
+    if problem is not None:
+        # Exiting with the message rather than a bare 1 puts the reason in the
+        # hercdb note as well as the log: report_stage records a string exit
+        # code verbatim, so the DB says *why* this dataset was rejected without
+        # anyone opening the log.
+        logger.error(f'unusable input dataset: {problem}')
+        sys.exit(f'unusable input dataset: {problem}')
+
     # Initialize dataset metadata in the working directory.
     working_dir.mkdir(parents=True, exist_ok=True)
     logger.info('initializing dataset metadata')
@@ -211,7 +229,9 @@ def main():
     with step(logger, 'generating normalized images (N)'):
         run_container([
             'spec-enhance',
-            '-i', str(dataset_dir / 'Flattened'),
+            '-i', str(dataset_dir / REL_SPEC_FLATTENED_DIR),
+            # NB: the *output* Processed/, which this job builds -- not the raw
+            # dataset's Processed/ that holds the RGB composite. See below.
             '-o', str(working_dir / 'Processed'),
             '--progress',
             '--suffix', 'N',
@@ -222,7 +242,7 @@ def main():
     # tuple: every pass shares IR_INPUT_GLOBS today, so Flattened/ is scanned
     # once instead of once per pass, and a pass that ever takes different inputs
     # still gets its own scan.
-    flattened_dir = dataset_dir / 'Flattened'
+    flattened_dir = dataset_dir / REL_SPEC_FLATTENED_DIR
     input_cache = {}
 
     def pass_inputs(globs):
@@ -246,7 +266,7 @@ def main():
 
     # copying RGB image
     with step(logger, 'copying RGB image'):
-        rgb_image = list((dataset_dir / 'Processed/').glob('*_PSC.tif'))
+        rgb_image = list((dataset_dir / REL_SPEC_RGB_DIR).glob(SPEC_RGB_GLOB))
         if len(rgb_image) == 0:
             logger.error('could not find RGB image in dataset directory')
             sys.exit(1)
@@ -295,5 +315,8 @@ def main():
 
 if __name__ == '__main__':
     from hercdb_status import report_stage
-    with report_stage('SPEC'):
+    # final=True: this is the job that produces the dataset, so it is the only
+    # one of the three allowed to report SPEC completed. `label` names it in the
+    # note when it fails, alongside the transfers' `staging` / `archive`.
+    with report_stage('SPEC', label='spec'):
         main()

@@ -114,7 +114,11 @@ def test_no_cluster_at_all_says_how_to_choose_one(monkeypatch):
         cluster.load_profile()
 
 
-def test_an_unknown_cluster_lists_the_ones_that_exist():
+def test_an_unknown_cluster_lists_the_ones_that_exist(monkeypatch):
+    # Stubbed like the test above: read from the real config this fails on any
+    # machine with an extra profile defined (an `ecc-test` sandbox, say).
+    monkeypatch.setattr(cluster, '_load_toml',
+                        lambda path: {'clusters': {'ecc': {}, 'lcc': {}}})
     with pytest.raises(RuntimeError, match='Available profiles: ecc, lcc'):
         cluster.load_profile('nope')
 
@@ -166,6 +170,19 @@ def test_the_globus_endpoints_fall_back_to_the_shared_defaults(monkeypatch):
     named = _profile_with(monkeypatch, cluster_endpoint='other-cluster')
     assert named.cluster_endpoint == 'other-cluster'
     assert named.archive_endpoint == 'herc-archive'
+
+
+def test_staging_reads_from_the_archive_unless_told_otherwise(monkeypatch):
+    # A sandbox archives to its own tree but must still read raw data from the
+    # real one, or staging looks for it in an empty collection.
+    assert _profile_with(monkeypatch).stage_endpoint == 'herc-archive'
+    assert _profile_with(monkeypatch,
+                         archive_endpoint='other-archive').stage_endpoint \
+        == 'other-archive'
+    split = _profile_with(monkeypatch, archive_endpoint='sandbox-archive',
+                          stage_endpoint='herc-archive')
+    assert split.archive_endpoint == 'sandbox-archive'
+    assert split.stage_endpoint == 'herc-archive'
 
 
 def test_a_missing_required_key_names_what_is_missing(monkeypatch):

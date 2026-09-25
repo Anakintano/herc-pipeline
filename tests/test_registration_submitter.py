@@ -19,8 +19,8 @@ nothing else in the repo enforces them:
   scan is refused wherever it is presented: interactively, on reload, and in the
   whole-file preflight.
 
-Skipped when the pipeline extra isn't installed (CI installs only the copytool
-and test extras), since the modules under test import educelab-hpc and friends.
+Skipped when the pipeline extra isn't installed, since the modules under test
+import educelab-hpc and friends.
 """
 import json
 from pathlib import Path

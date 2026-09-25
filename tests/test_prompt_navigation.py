@@ -12,8 +12,7 @@ Driven through prompt_toolkit's pipe input rather than by faking `prompt()`,
 because the behaviour under test *is* the key binding: a test that stubbed the
 prompt would pass with Up bound to nothing.
 
-Skipped when the pipeline extra isn't installed (CI installs only the copytool
-and test extras), the same as the submitter suites.
+Skipped when the pipeline extra isn't installed, the same as the submitter suites.
 """
 import pytest
 

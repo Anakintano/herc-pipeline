@@ -12,8 +12,8 @@ pinned down is that each of the four findings maps to the right level and says
 the right thing, and in particular that "links no CUDA runtime" and "could not
 tell" stay distinguishable -- they take opposite fixes.
 
-Skipped when the pipeline extra isn't installed (CI installs only the copytool
-and test extras), since the modules under test import educelab-hpc and friends.
+Skipped when the pipeline extra isn't installed, since the modules under test
+import educelab-hpc and friends.
 """
 import logging
 

@@ -111,6 +111,15 @@ Processed/PHerc0037/Web/PHerc0037Cr02_webify_20260804_121458
 `pipeline_transfer.py` creates each transfer item's destination directory before
 submitting, because Globus creates only the leaf of a recursive transfer.
 
+## Re-transfers
+
+Transfers run at `sync_level='checksum'`, so an item already at the destination
+with matching contents is skipped and one that differs is re-copied. This matters
+once published outputs are retained on scratch: a staging transfer then routinely
+finds its inputs already there. `'checksum'` rather than the cheaper `'exists'`
+is a correctness choice — a transfer that died partway leaves partial files,
+which `'exists'` would skip, handing a truncated input to the next stage.
+
 ## hercdb
 
 The submit scripts look up samples/datasets and record the pipelines they submit.
@@ -129,6 +138,19 @@ earlier pipeline — which is *every* run of either, since each mints a fresh
 hercdb recorded nothing, and a headless batch exited `1` on a clean run. 0.3.8
 takes the pipeline `version` described below. The other tools work against
 anything `>=0.3.0`; the floor is shared because the version guard is.
+
+Two earlier steps the autoqueue depends on: 0.3.2 added the `notes` field that
+records where a multi-job stage failed (pre-0.3.2 a server accepts it and
+silently drops it — the tell is a missing `notes` key in a
+`GET /pipelines/{id}/stages` response), and 0.3.3 parameterized the work-list
+route by `proc_type`, which is what gives PGS a work-list at all.
+
+**Upgrade the server and this venv before raising the floor here.**
+`check_hercdb_version()` runs in every dispatcher tick — `spectral_autoqueue`,
+`recon_autoqueue`, and `reg_autoqueue`/`web_autoqueue` through
+`processed_autoqueue.main()` — and in `hercdb_status._report()` inside every
+stage job of every running pipeline, so a floor above what is installed turns
+each of those into a hard exit.
 
 ### Backend
 
@@ -693,6 +715,22 @@ while every job behind it is cancelled for `DependencyNeverSatisfied` — withou
 the sentinel the process would sit at `submitted` forever. On success the
 dependency becomes unsatisfiable and Slurm deletes the job silently
 (`INVALID_DEPEND` is deliberately not requested).
+
+### Staged data cleanup
+
+`pipeline_cleanup.py` deletes the raw dataset a pipeline staged onto scratch,
+queued `afterok` on the archive transfer so nothing is removed until its copy is
+on Seagate. Disable it with `--keep-staged`. Before deleting it writes
+`<uber job id>.archived` into the shared dir, recording the published path and
+proc_type — the evidence a later reclaim pass will require before removing a
+published dataset.
+
+It reports nothing to hercdb and the sentinel does not watch it.
+
+Paths are data-root-relative and refused if they resolve outside
+`Layout(profile).data_dir` or name a directory less than two levels below it, so
+neither `..` nor a parent directory can be passed. Nothing here deletes on the
+archive endpoint.
 
 ### Resuming a failed stage
 
