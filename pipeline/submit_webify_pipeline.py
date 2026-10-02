@@ -40,6 +40,7 @@ from educelab.hpc.slurm import add_cwd_to_path
 # add cwd to path so the local cluster/common modules import under slurm
 add_cwd_to_path()
 import cluster
+import metadata as pipeline_meta
 # The publish rule lives with the script that applies it, so this submitter can
 # never decide a run publishes when the stage job would not.
 import pipeline_webify
@@ -416,7 +417,8 @@ def queue_pipeline(pipeline_name, pgs, spec, reg, group_title, item_title,
         id_log = (layout.shared_dir / f'{uber_job_id}.id').open('w')
 
     queue = uber.StageQueue(uber_job_id, cpu_job_args, id_log, dry_run,
-                            layout.log_dir)
+                            layout.log_dir,
+                            gpu_gres=profile.gpu_gres)
 
     # Stage data
     tx_id = queue.stage(
@@ -428,6 +430,8 @@ def queue_pipeline(pipeline_name, pgs, spec, reg, group_title, item_title,
 
     # Queue web prep job
     config['prep_out_path'] = str(prep_out_path)
+    # Minted here rather than by the job so hercdb has it from submission on.
+    prep_uuid = pipeline_meta.new_dataset_uuid()
     prep_id = queue.stage(
         'webify', 'Web prep',
         ['pipeline_webify.py',
@@ -438,6 +442,7 @@ def queue_pipeline(pipeline_name, pgs, spec, reg, group_title, item_title,
          # --processed-root default is for standalone runs only.
          '--processed-root', str(data_dir / prep_out_path.parent),
          '--name', prep_out_path.name,
+         '--dataset-uuid', prep_uuid,
          '--group-title', group_title,
          '--item-title', item_title,
          '--prep-container', str(prep_c),
@@ -479,7 +484,8 @@ def queue_pipeline(pipeline_name, pgs, spec, reg, group_title, item_title,
         stages_to_record = []
         if run_webify:
             stages_to_record.append(
-                ('WEB', [reg['path']], str(prep_out_path), prep_id))
+                ('WEB', [reg['path']], str(prep_out_path), prep_id,
+                 prep_uuid))
         uber._record_pipeline(uber_job_id, artifact_uuid, now.isoformat(),
                               stages_to_record)
 

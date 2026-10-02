@@ -152,6 +152,32 @@ def test_refuses_an_incomplete_dataset(data_root):
         pipeline_deploy.read_dataset(dataset, data_root)
 
 
+def test_skip_invalid_publishes_the_rest_of_the_batch(
+        monkeypatch, data_root, deploy, recorder):
+    """The dispatcher's batches are whatever hercdb listed, so one bad dataset
+    must not hold back the others queued with it."""
+    good = make_dataset(data_root, 'PHerc0010Cr01', group='P.Herc. 10',
+                        item='Cr. 1', papyrus='0010', cornice='01')
+    bad = make_dataset(data_root, 'PHerc0010Cr02', group='P.Herc. 10',
+                       item='Cr. 2', papyrus='0010', cornice='02',
+                       complete=False)
+    run_main(monkeypatch, data_root, deploy, [bad, good], '--skip-invalid')
+    state = json.loads((deploy.state_dir / 'deployed.json').read_text())
+    assert list(state) == ['PHerc0010Cr01']
+
+
+def test_without_skip_invalid_one_bad_dataset_stops_the_run(
+        monkeypatch, data_root, deploy, recorder):
+    good = make_dataset(data_root, 'PHerc0010Cr01', group='P.Herc. 10',
+                        item='Cr. 1', papyrus='0010', cornice='01')
+    bad = make_dataset(data_root, 'PHerc0010Cr02', group='P.Herc. 10',
+                       item='Cr. 2', papyrus='0010', cornice='02',
+                       complete=False)
+    with pytest.raises(SystemExit, match='not marked complete'):
+        run_main(monkeypatch, data_root, deploy, [bad, good])
+    assert recorder == []
+
+
 def test_refuses_an_id_that_disagrees_with_its_index(data_root):
     dataset = make_dataset(data_root, 'PHerc0010Cr01', group='P.Herc. 10',
                            item='Cr. 1', papyrus='0010', cornice='01')
@@ -239,6 +265,24 @@ def test_index_groups_trays_under_their_papyrus_in_order(data_root):
     # Relative to the catalog root, which the viewer reaches as its own data/.
     assert index[0]['subitems'][0]['manifest'] == \
         'voyager/PHerc0010Cr01/manifest.json'
+
+
+def test_index_natural_sorts_groups_and_trays_by_title():
+    # Records deployed in different runs can carry stale or missing sort keys;
+    # the titles alone decide the order.
+    state = {
+        'PHerc1065Cr01': {'group_title': 'P.Herc. 1065', 'item_title': 'Cr. 1',
+                          'sort': [1065, 1, 'PHerc1065Cr01']},
+        'PHerc0072Cr10': {'group_title': 'P.Herc. 72', 'item_title': 'Cr. 10'},
+        'PHerc0072Cr02': {'group_title': 'P.Herc. 72', 'item_title': 'Cr. 2',
+                          'sort': [10 ** 9, 2, 'PHerc0072Cr02']},
+    }
+
+    index = pipeline_deploy.build_index(state)
+
+    assert [g['title'] for g in index] == ['P.Herc. 72', 'P.Herc. 1065']
+    assert [leaf['title'] for leaf in index[0]['subitems']] == \
+        ['Cr. 2', 'Cr. 10']
 
 
 def test_uuid_map_names_one_object_per_artifact(data_root):
@@ -551,3 +595,86 @@ def test_a_failed_command_stops_the_job(caplog):
     run = pipeline_deploy.Runner(pipeline_deploy.logging.getLogger('test'))
     with pytest.raises(SystemExit, match='website upload failed'):
         run(['false'], step_name='website upload')
+
+
+def exits(*codes):
+    """A stand-in for `sp.run` that fails with each code in turn, then passes."""
+    calls = []
+
+    def run(cmd, check):
+        calls.append(cmd)
+        if len(calls) <= len(codes):
+            raise pipeline_deploy.sp.CalledProcessError(codes[len(calls) - 1],
+                                                        cmd)
+    run.calls = calls
+    return run
+
+
+@pytest.fixture
+def waits(monkeypatch):
+    slept = []
+    monkeypatch.setattr(pipeline_deploy.time, 'sleep', slept.append)
+    return slept
+
+
+def test_a_dropped_connection_is_retried_with_backoff(monkeypatch, waits):
+    fake = exits(12, 255)
+    monkeypatch.setattr(pipeline_deploy.sp, 'run', fake)
+    run = pipeline_deploy.Runner(pipeline_deploy.logging.getLogger('test'))
+    run(['rsync'], step_name='upload')
+    assert len(fake.calls) == 3
+    assert waits == list(pipeline_deploy.RETRY_WAITS[:2])
+
+
+def test_a_connection_that_keeps_failing_stops_the_job(monkeypatch, waits):
+    fake = exits(*[30] * 10)
+    monkeypatch.setattr(pipeline_deploy.sp, 'run', fake)
+    run = pipeline_deploy.Runner(pipeline_deploy.logging.getLogger('test'))
+    with pytest.raises(SystemExit, match='upload failed \\(exit 30\\)'):
+        run(['rsync'], step_name='upload')
+    assert len(fake.calls) == len(pipeline_deploy.RETRY_WAITS) + 1
+
+
+def test_a_failure_that_is_not_the_connection_is_not_retried(monkeypatch,
+                                                             waits):
+    fake = exits(23)
+    monkeypatch.setattr(pipeline_deploy.sp, 'run', fake)
+    run = pipeline_deploy.Runner(pipeline_deploy.logging.getLogger('test'))
+    with pytest.raises(SystemExit):
+        run(['rsync'], step_name='upload')
+    assert len(fake.calls) == 1 and waits == []
+
+
+# --- the shared ssh connection ----------------------------------------------
+
+def ssh_of(cmd):
+    """The ssh command a recorded rsync or removal runs through."""
+    if cmd[0] == 'ssh':
+        return cmd[:cmd.index('deploy@data.example.org')]
+    return pipeline_deploy.shlex.split(cmd[cmd.index('-e') + 1])
+
+
+def test_every_command_in_a_run_shares_one_connection(monkeypatch, data_root,
+                                                      deploy, recorder):
+    """The data host resets connections that arrive too fast, so the uploads
+    and removals must ride one master rather than open one each."""
+    ids = deploy_many(monkeypatch, data_root, deploy, 2)
+    recorder.clear()
+    dataset = make_dataset(data_root, 'PHerc0099Cr01', group='P.Herc. 99',
+                           item='Cr. 1', papyrus='0099', cornice='01')
+    run_main(monkeypatch, data_root, deploy, [dataset], '--retract', ids[0])
+    sshes = {tuple(ssh_of(cmd)) for cmd in recorder}
+    assert len(sshes) == 1
+    (ssh,) = sshes
+    assert 'ControlMaster=auto' in ssh
+    control = next(o for o in ssh if o.startswith('ControlPath='))
+    assert 'rm' in [c for cmd in recorder for c in cmd]
+    # Cleaned up with the run.
+    assert not Path(control.removeprefix('ControlPath=')).parent.exists()
+
+
+def test_the_ssh_identity_rides_the_shared_connection(tmp_path):
+    deploy = DeployProfile(data_host='h', data_root=PurePosixPath('/d'),
+                           state_dir=tmp_path, ssh_identity=Path('/k/id'))
+    with pipeline_deploy.shared_ssh(deploy) as ssh:
+        assert ssh[:3] == ['ssh', '-i', '/k/id']

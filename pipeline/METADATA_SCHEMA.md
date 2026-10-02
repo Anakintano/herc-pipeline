@@ -83,7 +83,7 @@ describes, and add the row below.
 {
   "schema_version": "2.1",
   "dataset_type": "pgs_processed | spectral_processed | registration | web",
-  "uuid": "<random UUID v4 generated at job start>",
+  "uuid": "<random UUID v4 minted at submission>",
   "created_at": "<ISO 8601 UTC at job start>",
   "completed_at": "<ISO 8601 UTC at job end, or null if complete is false>",
   "duration_seconds": 1234,
@@ -102,7 +102,7 @@ describes, and add the row below.
 | field | |
 |---|---|
 | `dataset_type` | `pgs_processed` (`pipeline_recon.py`), `spectral_processed` (`pipeline_spectral.py`), `registration` (`pipeline_registration.py`), `web` (`pipeline_webify.py`). Raw inputs are referenced by parents with synthetic types `pgs_raw` / `spectral_raw`; the raw datasets do not yet carry this field themselves |
-| `uuid` | random UUID v4, new on every run. A rerun with the same `--name` overwrites both the directory and the UUID |
+| `uuid` | random UUID v4, new on every run. The submitter mints it and records it in hercdb as the dataset's UUID; a standalone stage run mints its own at job start. A rerun with the same `--name` overwrites both the directory and the UUID |
 | `duration_seconds` | wall clock, `created_at` → `completed_at`. For a staged pipeline this includes queue waits, so it can be much larger than the compute it paid for |
 | `compute_seconds` | sum of `environment.stages[].elapsed_seconds` — time inside a job. `null` when no stage entry has a usable elapsed time |
 | `overrides` | override-flag names active during the run (e.g. `skip_uuid_mismatch`), so an auditor sees a result produced with a non-default safety setting. Empty list if none |

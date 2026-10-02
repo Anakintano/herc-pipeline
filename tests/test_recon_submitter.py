@@ -27,13 +27,15 @@ import educelab-hpc and friends.
 import argparse
 import json
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
 
 pytestmark = pytest.mark.pipeline
 
-from conftest import FakeBackend, FakeGlobusConfig, FakeSbatch, make_layout
+from conftest import (FakeBackend, FakeGlobusConfig, FakeSbatch, make_layout,
+                      requests_gpu)
 
 try:
     import metadata as pipeline_meta
@@ -336,7 +338,7 @@ def test_no_gpu_moves_only_those_two_onto_the_cpu_allocation(queue):
         args = fake.by_job_name(name)
         assert args[args.index('-A') + 1] == profile.cpu_account
         assert args[args.index('-p') + 1] == 'cpu-part'
-        assert not [a for a in args if a.startswith('--gres')]
+        assert not requests_gpu(args)
 
 
 def test_each_recon_job_asks_for_its_own_resources(queue):
@@ -516,7 +518,7 @@ def test_one_pgs_process_is_recorded_against_the_publishing_job(queue):
     (uber_job_id, artifact_uuid, _start, stages_recorded), = recorded
     assert uber_job_id == 'uber-test'
     assert artifact_uuid == 'artifact-uuid'
-    proc_type, inputs, output, slurm_id = stages_recorded[0]
+    proc_type, inputs, output, slurm_id, dataset_uuid = stages_recorded[0]
     assert len(stages_recorded) == 1
     assert proc_type == 'PGS'
     # The input path stays exactly as hercdb recorded it (no Dailies/ root) or
@@ -526,6 +528,15 @@ def test_one_pgs_process_is_recorded_against_the_publishing_job(queue):
     # The last stage job -- the one that publishes -- not the sentinel, and not
     # the first link of the chain.
     assert slurm_id == f'{1000 + ALL_JOBS.index(RECON_JOBS[-1]) + 1}'
+
+
+def test_every_recon_job_carries_the_dataset_uuid_hercdb_was_given(queue):
+    # Whichever stage job finds no record builds it, so each needs the UUID.
+    fake, _config, recorded = queue()
+    (_id, _artifact, _start, ((*_, dataset_uuid),)), = recorded
+    for job in RECON_JOBS:
+        args = fake.by_job_name(job)
+        assert args[args.index('--dataset-uuid') + 1] == dataset_uuid
 
 
 def test_nothing_is_recorded_when_recording_is_off(queue):
@@ -856,6 +867,16 @@ def test_a_recorded_pipeline_carries_the_shared_pipeline_version(run_main):
     code = run_main(cfgs=[entry()])
     assert code == submit_uber_pipeline.EXIT_OK
     assert run_main.backend.pipeline_versions == [pipeline_meta.PIPELINE_VERSION]
+
+
+def test_each_recorded_process_carries_its_output_dataset_uuid(run_main):
+    # hercdb>=0.3.9 stores it on the output dataset node, which is how the
+    # portal addresses a dataset before (or without) its job ever reporting.
+    code = run_main(cfgs=[entry(), entry()])
+    assert code == submit_uber_pipeline.EXIT_OK
+    uuids = run_main.backend.process_uuids
+    assert len(uuids) == 2 and len(set(uuids)) == 2
+    assert all(uuid.UUID(u) for u in uuids)
 
 
 def test_a_headless_run_reaches_no_prompt_at_all(run_main, monkeypatch):

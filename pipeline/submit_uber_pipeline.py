@@ -1072,7 +1072,9 @@ def _record_pipeline(uber_job_id, artifact_uuid, start_iso, stages):
     """Write the submitted pipeline + its processes to hercdb (best-effort).
 
     ``stages`` is an ordered list of ``(proc_type, input_paths, output_path,
-    slurm_id)`` for the stages that were queued, in dependency order. Warns and
+    slurm_id, dataset_uuid)`` for the stages that were queued, in dependency
+    order. ``dataset_uuid`` is the one handed to that stage's job, so hercdb and
+    the output's metadata.json agree on it from submission on. Warns and
     continues on any individual failure so a recording problem never blocks
     submission. No-op when no backend is configured or no artifact UUID is known.
 
@@ -1112,11 +1114,11 @@ def _record_pipeline(uber_job_id, artifact_uuid, start_iso, stages):
         return
 
     n = 0
-    for proc_type, input_paths, output_path, slurm_id in stages:
+    for proc_type, input_paths, output_path, slurm_id, dataset_uuid in stages:
         try:
             res = backend.initialize_process(
                 uber_job_id, proc_type, input_paths, output_path,
-                str(slurm_id), start_iso)
+                str(slurm_id), start_iso, output_dataset_uuid=dataset_uuid)
         except Exception as e:
             print_fmt(HTML(f'<ansiyellow>Could not record {proc_type} process '
                            f'for {uber_job_id}: {escape(str(e))}</ansiyellow>'))
@@ -1274,6 +1276,10 @@ def _job_args(uber_job_id, name, alloc, log_dir, mail=True):
     return args
 
 
+# Memory for a transfer job, which runs globus_sdk and a polling loop.
+TRANSFER_MEM = '1G'
+
+
 def _transfer_args(src, dst, label, paths, proc_type=None, report_label=None):
     """A pipeline_transfer.py invocation, for a staging or an archive job.
 
@@ -1355,14 +1361,27 @@ class StageQueue:
 
     Shared by all the submitters, so the job-name convention, log destination,
     dry-run placeholder, id log and plan-table column widths are the same in each.
+
+    `gpu_gres` is the profile's, and only its name is used: to ask for zero GPUs
+    on a transfer job, since a CPU partition may still be made of GPU nodes.
     """
 
-    def __init__(self, uber_job_id, cpu_job_args, id_log, dry_run, log_dir):
+    def __init__(self, uber_job_id, cpu_job_args, id_log, dry_run, log_dir,
+                 gpu_gres=None):
         self.uber_job_id = uber_job_id
         self.cpu_job_args = list(cpu_job_args)
         self.id_log = id_log
         self.dry_run = dry_run
         self.log_dir = log_dir
+        self.gpu_gres = gpu_gres
+
+    def transfer_alloc(self):
+        """The allocation for a `pipeline_transfer.py` job: one core, a little
+        memory, no GPU. Globus moves the data; the job only waits on it."""
+        args = ['--cpus-per-task=1', f'--mem={TRANSFER_MEM}']
+        if self.gpu_gres:
+            args.append(f'--gres={self.gpu_gres.rsplit(":", 1)[0]}:0')
+        return args
 
     def submit(self, args):
         """Queue one job, or fake it on a dry run, logging the id either way."""
@@ -1378,6 +1397,8 @@ class StageQueue:
         `name` is both the job-name suffix and the key into `common.STAGE_RESOURCES`,
         so a stage's wall time, CPU count and memory come from the table rather than
         this call site.
+        A `pipeline_transfer.py` job takes `transfer_alloc()` instead of the
+        table's CPU count, whichever stage it is.
 
         A disabled stage queues nothing and prints a blank id, which is how the table
         shows that the dataset on that row is being reused rather than produced. `deps`
@@ -1388,6 +1409,8 @@ class StageQueue:
         if enabled:
             res = STAGE_RESOURCES[name]
             cpus = res.get('cpus')
+            alloc = (self.transfer_alloc() if cmd[0] == 'pipeline_transfer.py'
+                     else [f'--cpus-per-task={cpus}'] if cpus else [])
             job_id = self.submit([
                 *_job_args(self.uber_job_id, name, self.cpu_job_args,
                            self.log_dir),
@@ -1400,7 +1423,7 @@ class StageQueue:
                 # decide how much is in flight would fill its quota with them and
                 # quietly stop submitting.
                 '--kill-on-invalid-dep=yes',
-                *([f'--cpus-per-task={cpus}'] if cpus else []),
+                *alloc,
                 f'--time={res["time"]}',
                 *cmd,
             ])
@@ -1625,6 +1648,11 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
     prep_out_path = out_path('prep', PROCESSED_TYPE_WEB, 'webify', 'Web prep',
                              run_prep)
 
+    # Each output's UUID, minted here rather than by its job so hercdb has it from
+    # submission on. Only used for the stages this run produces.
+    pgs_uuid, spec_uuid, reg_uuid, prep_uuid = (
+        pipeline_meta.new_dataset_uuid() for _ in range(4))
+
     # Resolve stage containers up front (newest version-sorted match per name)
     # so a missing or misnamed .sif fails here, interactively on the login node,
     # instead of hours into the queued pipeline. Each is passed explicitly to
@@ -1690,7 +1718,8 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
         id_log = (layout.shared_dir / f'{uber_job_id}.id').open('w')
 
     queue = StageQueue(uber_job_id, cpu_job_args, id_log, dry_run,
-                       layout.log_dir)
+                       layout.log_dir,
+                       gpu_gres=profile.gpu_gres)
 
     # Stage data: always the raw inputs, plus any pre-processed dataset this run
     # is reusing rather than generating. Webify output is ignored -- nothing
@@ -1726,6 +1755,7 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
                 # the dataset ({name}.obj, {name}_depth.tif, ...).
                 '--processed-root', str(data_dir / pgs_out_path.parent),
                 '-n', pgs_out_path.name,
+                '--dataset-uuid', pgs_uuid,
                 '--pgs-container', str(pgs_recon_c),
                 '--rt-container', str(rt_c),
                 *config['stages']['pgs']['flags'],
@@ -1751,6 +1781,7 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
          '-i', str(spec_raw_path),
          '--processed-root', str(data_dir / spec_out_path.parent),
          '-n', spec_out_path.name,
+         '--dataset-uuid', spec_uuid,
          '--spec-an-container', str(spec_an_c),
          *config['stages']['spec']['flags']],
         deps=[tx_id], enabled=run_spec, out_name=spec_out_path.name)
@@ -1764,6 +1795,7 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
          '--spec-dir', str(data_dir / spec_out_path),
          '--processed-root', str(data_dir / reg_out_path.parent),
          '--name', reg_out_path.name,
+         '--dataset-uuid', reg_uuid,
          '--output-stem', pipeline_name,
          '--pgs-container', str(pgs_recon_c),
          '--rt-container', str(rt_c),
@@ -1781,6 +1813,7 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
          '--pgs-dir', str(data_dir / pgs_out_path),
          '--processed-root', str(data_dir / prep_out_path.parent),
          '--name', prep_out_path.name,
+         '--dataset-uuid', prep_uuid,
          '--group-title', group_title,
          '--item-title', item_title,
          '--prep-container', str(prep_c),
@@ -1805,6 +1838,7 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
                 *_job_args(uber_job_id, 'archive', cpu_job_args,
                            layout.log_dir),
                 *_dependency('afterok', [job_id]),
+                *queue.transfer_alloc(),
                 f'--time={STAGE_RESOURCES["archive"]["time"]}',
                 *_transfer_args(profile.cluster_endpoint,
                                 profile.archive_endpoint,
@@ -1830,17 +1864,19 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
         stages_to_record = []
         if run_pgs:
             stages_to_record.append(
-                ('PGS', [pgs['path']], str(pgs_out_path), pgs_id))
+                ('PGS', [pgs['path']], str(pgs_out_path), pgs_id, pgs_uuid))
         if run_spec:
             stages_to_record.append(
-                ('SPEC', [spec['path']], str(spec_out_path), spec_id))
+                ('SPEC', [spec['path']], str(spec_out_path), spec_id,
+                 spec_uuid))
         if run_reg:
             stages_to_record.append(
                 ('REG', [str(pgs_out_path), str(spec_out_path)],
-                 str(reg_out_path), reg_id))
+                 str(reg_out_path), reg_id, reg_uuid))
         if run_prep:
             stages_to_record.append(
-                ('WEB', [str(reg_out_path)], str(prep_out_path), prep_id))
+                ('WEB', [str(reg_out_path)], str(prep_out_path), prep_id,
+                 prep_uuid))
         _record_pipeline(uber_job_id, artifact_uuid, now.isoformat(),
                          stages_to_record)
 

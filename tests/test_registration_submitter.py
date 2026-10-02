@@ -29,7 +29,7 @@ import pytest
 
 pytestmark = pytest.mark.pipeline
 
-from conftest import FakeSbatch, make_layout
+from conftest import FakeSbatch, make_layout, requests_gpu
 
 try:
     import pipeline_registration
@@ -170,7 +170,7 @@ def test_every_job_is_cpu_only(queue):
     for name in fake.job_names():
         args = fake.by_job_name(name)
         assert '-p' in args and args[args.index('-p') + 1] == 'cpu-part'
-        assert not any(a.startswith('--gres') for a in args)
+        assert not requests_gpu(args)
 
 
 def test_the_processed_datasets_are_staged_and_read_verbatim(queue):
@@ -271,13 +271,20 @@ def test_one_reg_process_is_recorded_with_the_paths_hercdb_gave_us(queue):
     _fake, config, recorded = queue()
     (_job_id, artifact_uuid, _start, stages_recorded), = recorded
     assert artifact_uuid == 'artifact-uuid'
-    (proc_type, inputs, output, slurm_id), = stages_recorded
+    (proc_type, inputs, output, slurm_id, dataset_uuid), = stages_recorded
     assert proc_type == 'REG'
     # Both inputs go back exactly as hercdb recorded them, unshimmed: they are
     # the keys the REG process is matched on.
     assert inputs == [PGS_PATH, SPEC_PATH]
     assert output == config['reg_out_path']
     assert slurm_id == '1002'
+
+
+def test_the_reg_job_writes_the_dataset_uuid_hercdb_was_given(queue):
+    fake, _config, recorded = queue()
+    (_id, _artifact, _start, ((*_, dataset_uuid),)), = recorded
+    args = fake.by_job_name('reg')
+    assert args[args.index('--dataset-uuid') + 1] == dataset_uuid
 
 
 def test_nothing_is_recorded_when_recording_is_off(queue):

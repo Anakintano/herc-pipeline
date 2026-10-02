@@ -372,6 +372,7 @@ def main():
     # default is the standalone-run fallback, not where the pipeline publishes.
     env_args.add_argument('--processed-root', type=Path,
                           default=_LAYOUT.processed_dir(PROCESSED_TYPE_REG))
+    pipeline_meta.add_dataset_uuid_arg(env_args)
     # Nothing downstream can read the result with this off: the published path is
     # what the submitter told hercdb and what an archive transfer would send.
     env_args.add_argument('--publish', default=PUBLISH_DEFAULT,
@@ -541,6 +542,7 @@ def main():
         slurm_job_id=SLURM_JOB_ID,
         slurm_node=SLURM_NODE_NAME,
         uber_job_id=UBER_JOB_ID,
+        dataset_uuid=args.dataset_uuid,
     )
     pipeline_meta.write_metadata(working_dir, job_metadata)
 

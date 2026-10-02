@@ -311,6 +311,10 @@ STAGE_RESOURCES = {
     # Read by autoqueue.reclaim(), which queues pipeline_cleanup.py on its own
     # schedule rather than as a stage of any pipeline.
     'cleanup': {'time': '00:20:00'},
+    # deploy_autoqueue.py's chain. Longer than a pipeline's own staging, since
+    # one chain carries every dataset that changed since the last tick.
+    'deploy-stage': {'time': '02:00:00'},
+    'deploy': {'time': '02:00:00'},
 }
 
 

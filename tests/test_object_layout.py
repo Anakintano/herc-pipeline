@@ -185,7 +185,7 @@ def test_a_reused_dataset_is_staged_by_its_saved_path(queue):
 def test_processed_output_paths_are_recorded_data_root_relative(queue):
     _fake, config, recorded = queue()
     (_uber_job_id, _artifact_uuid, _start_iso, stages_to_record), = recorded
-    by_type = {t: (inputs, out) for t, inputs, out, _id in stages_to_record}
+    by_type = {t: (inputs, out) for t, inputs, out, _id, _uuid in stages_to_record}
     assert by_type['PGS'][1] == config['pgs_out_path']
     # REG's inputs are lookup keys into the output paths PGS/SPEC recorded, so
     # they have to be spelled the same way.
@@ -193,6 +193,20 @@ def test_processed_output_paths_are_recorded_data_root_relative(queue):
                                  config['spec_out_path']]
     # Raw input paths stay exactly as hercdb recorded them.
     assert by_type['PGS'][0] == [PGS_RAW_PATH]
+
+
+def test_each_stage_job_carries_its_own_recorded_dataset_uuid(queue):
+    fake, _config, recorded = queue()
+    (_id, _artifact, _start, stages_to_record), = recorded
+    uuids = {t: u for t, _inputs, _out, _job, u in stages_to_record}
+    assert len(set(uuids.values())) == 4
+    for proc_type, job in (('SPEC', 'spec'), ('REG', 'reg'), ('WEB', 'webify')):
+        assert flag(fake.by_job_name(job), '--dataset-uuid') == uuids[proc_type]
+    recon_jobs = [a for a in fake.calls
+                  if any(x.startswith('--job-name=uber-test-recon-') for x in a)
+                  and '--dataset-uuid' in a]
+    assert recon_jobs
+    assert {flag(a, '--dataset-uuid') for a in recon_jobs} == {uuids['PGS']}
 
 
 # --- no migration: a saved path is read verbatim ----------------------------

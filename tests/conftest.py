@@ -42,6 +42,12 @@ class FakeSbatch:
                 if a.startswith('--job-name=')]
 
 
+def requests_gpu(args):
+    """Whether sbatch args ask for a GPU. A transfer job's `--gres=<name>:0`
+    is an explicit request for none, so it doesn't count."""
+    return any(a.startswith('--gres') and not a.endswith(':0') for a in args)
+
+
 def make_layout(scratch_dir, name='lcc'):
     """A `common.Layout` over a real cluster profile rooted at `scratch_dir`.
 
@@ -115,7 +121,8 @@ class FakeBackend:
     hercdb-backend contract, and a change to it must break both at once rather
     than leaving one suite testing against a shape nothing implements. `version`
     is keyword-only in practice and defaults to None so a caller predating it
-    still matches, which is exactly how hercdb>=0.3.8 takes it.
+    still matches, which is exactly how hercdb>=0.3.8 takes it; the same goes
+    for `output_dataset_uuid` from 0.3.9.
     """
 
     def __init__(self, ok=True):
@@ -123,6 +130,7 @@ class FakeBackend:
         self.pipelines = []
         self.pipeline_versions = []
         self.processes = []
+        self.process_uuids = []
 
     def check(self):
         return True
@@ -134,8 +142,9 @@ class FakeBackend:
         return uber_job_id if self.ok else None
 
     def initialize_process(self, uber_job_id, proc_type, inputs, output,
-                           slurm_id, start_iso):
+                           slurm_id, start_iso, output_dataset_uuid=None):
         self.processes.append((uber_job_id, proc_type, slurm_id))
+        self.process_uuids.append(output_dataset_uuid)
         return proc_type if self.ok else None
 
 

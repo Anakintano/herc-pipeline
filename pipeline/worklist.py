@@ -28,20 +28,23 @@ from natsort import natsorted
 from common import dataset_is_usable
 
 
-def _newest_usable(backend, uuid, ds_type):
+def newest_usable(datasets):
     """The dataset `select_dataset()` would have put first, or None.
 
     Newest-first by path rather than by date: these are timestamped output
     directories (`<name>_<suffix>_<ts>`), so the path *is* the chronology, and
     natsort is what keeps `_9` before `_10`.
     """
-    datasets = backend.get_datasets_for_educelabid(uuid, ds_type) or []
-    datasets = natsorted(datasets, reverse=True,
+    datasets = natsorted(datasets or [], reverse=True,
                          key=lambda ds: ds.get('path') or '')
     for ds in datasets:
         if dataset_is_usable(ds):
             return ds
     return None
+
+
+def _newest_usable(backend, uuid, ds_type):
+    return newest_usable(backend.get_datasets_for_educelabid(uuid, ds_type))
 
 
 def _pipelines_by_artifact(backend):

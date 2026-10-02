@@ -28,8 +28,11 @@ import json
 import logging
 import re
 import shlex
+import shutil
 import subprocess as sp
 import sys
+import tempfile
+import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime as dt, timezone as tz
@@ -38,6 +41,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from educelab.hpc.perf import timedelta_str
 from educelab.hpc.slurm import add_cwd_to_path
+from natsort import natsorted
 
 # add cwd to path so the local cluster/common modules import under slurm
 add_cwd_to_path()
@@ -62,8 +66,17 @@ UUIDS_NAME = 'uuids.json'
 LOCK_NAME = '.lock'
 
 # `-i` itemizes what moved, which is the only record of an upload that survives
-# in the job log.
-RSYNC = ['rsync', '-a', '-i']
+# in the job log. `--timeout` turns a stalled connection into an exit the
+# runner retries, rather than a job that hangs until its wall time.
+RSYNC = ['rsync', '-a', '-i', '--timeout=300']
+
+# Exit codes that mean the connection failed rather than the command: rsync's
+# socket, protocol-stream and timeout errors, and ssh's own 255. Every command
+# the runner issues is safe to repeat, so these are retried.
+_TRANSIENT_EXITS = {10, 12, 30, 35, 255}
+
+# Waits between attempts, in seconds; one more attempt than there are waits.
+RETRY_WAITS = (30, 60, 120)
 
 # An object id names a directory on the data host that a retraction deletes, so
 # it has to be exactly one ordinary path component.
@@ -89,7 +102,8 @@ class Runner:
 
     One seam, so a dry run is one flag and a test can assert the *order* the
     uploads happened in -- which is the whole correctness argument. Exits the job
-    on a failure, naming the step.
+    on a failure, naming the step, after retrying one that looks like a dropped
+    connection: a rerun rsync resends only what didn't arrive.
     """
 
     def __init__(self, logger, dry_run: bool = False):
@@ -102,13 +116,20 @@ class Runner:
             self.logger.info(f'--dry-run: would run: {" ".join(cmd)}')
             return
         self.logger.debug(f'running: {" ".join(cmd)}')
-        try:
-            sp.run(cmd, check=True)
-        except sp.CalledProcessError as e:
-            sys.exit(f'ERROR: {step_name} failed (exit {e.returncode}): '
-                     f'{" ".join(cmd)}')
-        except OSError as e:
-            sys.exit(f'ERROR: {step_name} could not run: {e}')
+        for attempt, wait in enumerate((*RETRY_WAITS, None), start=1):
+            try:
+                sp.run(cmd, check=True)
+                return
+            except sp.CalledProcessError as e:
+                if wait is None or e.returncode not in _TRANSIENT_EXITS:
+                    sys.exit(f'ERROR: {step_name} failed (exit {e.returncode}): '
+                             f'{" ".join(cmd)}')
+                self.logger.warning(
+                    f'{step_name}: connection failed (exit {e.returncode}), '
+                    f'retrying in {wait}s [{attempt}/{len(RETRY_WAITS) + 1}]')
+                time.sleep(wait)
+            except OSError as e:
+                sys.exit(f'ERROR: {step_name} could not run: {e}')
 
 
 @dataclass(frozen=True)
@@ -222,6 +243,26 @@ def read_dataset(dataset: Path, data_root: Path) -> WebObject:
     )
 
 
+def read_datasets(datasets: Sequence[Path], data_root: Path,
+                  skip_invalid: bool, logger) -> List[WebObject]:
+    """`read_dataset()` over a batch, optionally dropping the ones that fail.
+
+    `skip_invalid` is for the dispatcher, whose batches are whatever hercdb
+    listed: one bad dataset would otherwise hold back every object queued with
+    it, every tick. The dispatcher's retry cap parks one that keeps failing.
+    """
+    objects = []
+    for d in datasets:
+        try:
+            objects.append(read_dataset(d if d.is_absolute() else data_root / d,
+                                        data_root))
+        except SystemExit as e:
+            if not skip_invalid:
+                raise
+            logger.error(f'skipping {d}: {e}')
+    return objects
+
+
 def select(objects: Sequence[WebObject], state: Dict, force: bool,
            logger) -> List[WebObject]:
     """The objects whose deployed record doesn't already name this dataset.
@@ -289,20 +330,22 @@ def build_index(state: Dict) -> List[Dict]:
     Manifest paths are relative to the catalog root, which the viewer resolves
     against its own `data/` -- the same directory, reached through the web
     host's symlink -- and which resolve the same way on the data host directly.
+
+    Groups and their leaves are natural-sorted by title, so the order doesn't
+    depend on the sort keys recorded by whichever run deployed each object.
     """
     groups: Dict[str, List[Dict]] = {}
-    order: List[str] = []
-    for oid, rec in _records(state):
-        title = rec.get('group_title') or oid
-        if title not in groups:
-            groups[title] = []
-            order.append(title)
-        groups[title].append({
+    for oid, rec in state.items():
+        groups.setdefault(rec.get('group_title') or oid, []).append({
             'title': rec.get('item_title') or oid,
             'object': oid,
             'manifest': f'{VOYAGER_DIR}/{oid}/manifest.json',
         })
-    return [{'title': title, 'subitems': groups[title]} for title in order]
+    return [{'title': title,
+             'subitems': natsorted(leaves,
+                                   key=lambda s: (s['title'], s['object']))}
+            for title, leaves in natsorted(groups.items(),
+                                           key=lambda kv: kv[0])]
 
 
 def build_uuid_map(state: Dict) -> Dict[str, Dict]:
@@ -340,11 +383,32 @@ def _write_json(path: Path, data, logger, dry_run: bool = False) -> None:
     logger.info(f' - wrote {path}')
 
 
-def _ssh_args(deploy) -> List[str]:
-    """`-e ssh ...`, when the profile names a key to use."""
-    if deploy.ssh_identity is None:
-        return []
-    return ['-e', f'ssh -i {deploy.ssh_identity}']
+@contextmanager
+def shared_ssh(deploy):
+    """Yield an ssh command whose connections share one login to the data host.
+
+    Every rsync and removal would otherwise open its own connection, two per
+    object, and the data host resets them once they arrive too fast. The first
+    command opens a master connection and the rest ride on it.
+
+    The control socket lives under /tmp rather than $TMPDIR, whose per-job path
+    on a compute node can push it past the ~100-character socket path limit.
+    """
+    control_dir = Path(tempfile.mkdtemp(prefix='deploy-ssh-', dir='/tmp'))
+    identity = [] if deploy.ssh_identity is None else \
+        ['-i', str(deploy.ssh_identity)]
+    ssh = ['ssh', *identity,
+           '-o', 'ControlMaster=auto',
+           '-o', f'ControlPath={control_dir}/%C',
+           '-o', 'ControlPersist=120',
+           '-o', 'ServerAliveInterval=30']
+    try:
+        yield ssh
+    finally:
+        # Only if a master was opened: a dry run or a test never opens one.
+        if any(control_dir.iterdir()):
+            sp.run([*ssh, '-O', 'exit', deploy.data_host], capture_output=True)
+        shutil.rmtree(control_dir, ignore_errors=True)
 
 
 def _remote_dir(host: str, path: PurePosixPath) -> str:
@@ -361,7 +425,7 @@ def _mkpath(path: PurePosixPath) -> List[str]:
     return ['--rsync-path', f'mkdir -p {path} && rsync']
 
 
-def upload_object(run: Runner, deploy, obj: WebObject) -> None:
+def upload_object(run: Runner, deploy, obj: WebObject, ssh) -> None:
     """Put one object's assets on the data host.
 
     `--delete` is scoped to the object's own directories, which is what collects
@@ -369,39 +433,38 @@ def upload_object(run: Runner, deploy, obj: WebObject) -> None:
     """
     voyager_src = obj.dataset / VOYAGER_DIR / obj.object_id
     voyager_dst = deploy.data_root / VOYAGER_DIR / obj.object_id
-    run([*RSYNC, '--delete', *_mkpath(voyager_dst), *_ssh_args(deploy),
+    run([*RSYNC, '--delete', *_mkpath(voyager_dst), '-e', shlex.join(ssh),
          f'{voyager_src}/', _remote_dir(deploy.data_host, voyager_dst)],
         step_name=f'{obj.object_id} catalog upload')
 
     if not obj.jpgs:
         return
     jpg_dst = deploy.data_root / JPG_DIR / obj.object_id
-    run([*RSYNC, '--delete', *_mkpath(jpg_dst), *_ssh_args(deploy),
+    run([*RSYNC, '--delete', *_mkpath(jpg_dst), '-e', shlex.join(ssh),
          f'{obj.dataset / JPG_DIR}/', _remote_dir(deploy.data_host, jpg_dst)],
         step_name=f'{obj.object_id} jpg upload')
 
 
-def upload_root_file(run: Runner, deploy, src: Path) -> None:
+def upload_root_file(run: Runner, deploy, src: Path, ssh) -> None:
     """Publish one generated file at the catalog root, under its own name.
 
     rsync writes it under a temporary name and renames it, so a reader never
     sees half of one.
     """
     dst = deploy.data_root / src.name
-    run([*RSYNC, *_mkpath(deploy.data_root), *_ssh_args(deploy), src,
+    run([*RSYNC, *_mkpath(deploy.data_root), '-e', shlex.join(ssh), src,
          f'{deploy.data_host}:{dst}'],
         step_name=f'{src.name} upload')
 
 
-def delete_objects(run: Runner, deploy, object_ids: Sequence[str]) -> None:
+def delete_objects(run: Runner, deploy, object_ids: Sequence[str],
+                   ssh) -> None:
     """Remove retracted objects' directories from the data host, in batches."""
-    identity = [] if deploy.ssh_identity is None else \
-        ['-i', str(deploy.ssh_identity)]
     for i in range(0, len(object_ids), _REMOVE_BATCH):
         batch = object_ids[i:i + _REMOVE_BATCH]
         paths = [deploy.data_root / d / oid
                  for oid in batch for d in (VOYAGER_DIR, JPG_DIR)]
-        run(['ssh', *identity, deploy.data_host, 'rm', '-rf', '--',
+        run([*ssh, deploy.data_host, 'rm', '-rf', '--',
              *[shlex.quote(str(p)) for p in paths]],
             step_name=f'removal of {len(batch)} object(s)')
 
@@ -448,6 +511,9 @@ def main():
                         metavar='N',
                         help='Refuse to retract more than N deployed objects in '
                              'one run (default: %(default)s)')
+    parser.add_argument('--skip-invalid', action='store_true',
+                        help='Log a dataset that fails validation and publish '
+                             'the rest, rather than refusing the whole run')
     parser.add_argument('--force', action='store_true',
                         help='Redeploy an object even when its deployed record '
                              'already names this dataset')
@@ -491,9 +557,8 @@ def run_deploy(args, deploy, logger) -> None:
     run = Runner(logger, dry_run=args.dry_run)
 
     with step(logger, 'reading staged datasets'):
-        objects = [read_dataset(d if d.is_absolute() else args.data_root / d,
-                                args.data_root)
-                   for d in args.datasets]
+        objects = read_datasets(args.datasets, args.data_root,
+                                args.skip_invalid, logger)
 
     state_path = deploy.state_dir / STATE_NAME
     state = _load_json(state_path, 'deploy state') if state_path.exists() else {}
@@ -527,25 +592,26 @@ def run_deploy(args, deploy, logger) -> None:
     index_data = build_index(new_state)
     uuid_data = build_uuid_map(new_state)
 
-    if selected:
-        with step(logger, f'uploading {len(selected)} object(s)'):
-            for obj in selected:
-                logger.info(f' - {obj.object_id} ({len(obj.jpgs)} jpg)')
-                upload_object(run, deploy, obj)
+    with shared_ssh(deploy) as ssh:
+        if selected:
+            with step(logger, f'uploading {len(selected)} object(s)'):
+                for obj in selected:
+                    logger.info(f' - {obj.object_id} ({len(obj.jpgs)} jpg)')
+                    upload_object(run, deploy, obj, ssh)
 
-    # The index and lookup only now, so neither names an asset that isn't up.
-    with step(logger, 'publishing the catalog index'):
-        index = deploy.state_dir / INDEX_NAME
-        uuids = deploy.state_dir / UUIDS_NAME
-        _write_json(index, index_data, logger, args.dry_run)
-        _write_json(uuids, uuid_data, logger, args.dry_run)
-        upload_root_file(run, deploy, index)
-        upload_root_file(run, deploy, uuids)
+        # The index and lookup only now, so neither names an asset that isn't up.
+        with step(logger, 'publishing the catalog index'):
+            index = deploy.state_dir / INDEX_NAME
+            uuids = deploy.state_dir / UUIDS_NAME
+            _write_json(index, index_data, logger, args.dry_run)
+            _write_json(uuids, uuid_data, logger, args.dry_run)
+            upload_root_file(run, deploy, index, ssh)
+            upload_root_file(run, deploy, uuids, ssh)
 
-    # Retracted assets only once no published index names them.
-    if retracted:
-        with step(logger, f'removing {len(retracted)} object(s)'):
-            delete_objects(run, deploy, retracted)
+        # Retracted assets only once no published index names them.
+        if retracted:
+            with step(logger, f'removing {len(retracted)} object(s)'):
+                delete_objects(run, deploy, retracted, ssh)
 
     # Last: a record written before its upload would make the next run skip an
     # object that never made it, or never finish removing one.

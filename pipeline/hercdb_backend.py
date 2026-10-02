@@ -20,7 +20,8 @@ record submitted pipelines and their progress.
     get_pipeline_stages(pipeline_id)          -> list[dict]|None one pipeline's processes
     initialize_pipeline(pipeline_id, artifact_uuid, datetime)        -> dict|None
     initialize_process(pipeline_id, proc_type, input_dataset_paths,
-                       output_dataset_path, slurm_id, start_datetime) -> dict|None
+                       output_dataset_path, slurm_id, start_datetime,
+                       output_dataset_uuid=None)              -> dict|None
     update_process_status(pipeline_id, proc_type, status, end_datetime,
                           notes=None)                                 -> dict|None
 
@@ -161,10 +162,12 @@ class DirectBackend:
                                             version=version)
 
     def initialize_process(self, pipeline_id, proc_type, input_dataset_paths,
-                           output_dataset_path, slurm_id, start_datetime):
+                           output_dataset_path, slurm_id, start_datetime,
+                           output_dataset_uuid=None):
         return self._db.initialize_process(
             pipeline_id, proc_type, input_dataset_paths,
-            output_dataset_path, slurm_id, start_datetime)
+            output_dataset_path, slurm_id, start_datetime,
+            output_dataset_uuid=output_dataset_uuid)
 
     def update_process_status(self, pipeline_id, proc_type, status, end_datetime,
                               notes=None):
@@ -266,11 +269,14 @@ class ClientBackend:
             version=version)
 
     def initialize_process(self, pipeline_id, proc_type, input_dataset_paths,
-                           output_dataset_path, slurm_id, start_datetime):
-        # pipeline/input not found (404) or bad proc_type (400) -> None
+                           output_dataset_path, slurm_id, start_datetime,
+                           output_dataset_uuid=None):
+        # pipeline/input not found (404) or bad proc_type (400) -> None. A
+        # malformed UUID is a 422 and, like a bad version, is left to raise.
         return _not_found_as_none(
             self._client.initialize_process, pipeline_id, proc_type,
             input_dataset_paths, output_dataset_path, slurm_id, start_datetime,
+            output_dataset_uuid=output_dataset_uuid,
             not_found_codes=(404, 400))
 
     def update_process_status(self, pipeline_id, proc_type, status, end_datetime,

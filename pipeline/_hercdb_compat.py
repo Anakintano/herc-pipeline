@@ -37,9 +37,10 @@ from packaging.specifiers import SpecifierSet
 # takes an optional `version` on initialize_pipeline and records it on the Pipeline
 # node; _record_pipeline() always sends one, and on an older install that argument
 # is a TypeError the recording path would swallow as a warning -- so the floor moves
-# rather than the call being made conditional. Require >=0.3.8 and stay below the
-# next breaking line.
-SUPPORTED_HERCDB = SpecifierSet(">=0.3.8,<0.4")
+# rather than the call being made conditional. 0.3.9 takes `output_dataset_uuid` on
+# initialize_process, which _record_pipeline() always sends, so the floor moves
+# again for the same reason. Require >=0.3.9 and stay below the next breaking line.
+SUPPORTED_HERCDB = SpecifierSet(">=0.3.9,<0.4")
 
 
 def check_hercdb_version() -> str:

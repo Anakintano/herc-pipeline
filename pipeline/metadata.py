@@ -4,6 +4,7 @@ Helpers for building, reading, hashing, and writing the `metadata.json` file
 that every processed dataset directory carries. See METADATA_SCHEMA.md for the
 schema definition.
 """
+import argparse
 import hashlib
 import json
 import logging
@@ -599,6 +600,27 @@ def compute_seconds(metadata: Dict[str, Any]) -> Optional[int]:
     return int(sum(values)) if values else None
 
 
+def new_dataset_uuid() -> str:
+    """A fresh UUID for one output dataset."""
+    return str(_uuid.uuid4())
+
+
+def dataset_uuid_arg(value: str) -> str:
+    """argparse `type` for `--dataset-uuid`: the UUID in canonical form."""
+    try:
+        return str(_uuid.UUID(value))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{value}' is not a UUID") from None
+
+
+def add_dataset_uuid_arg(group) -> None:
+    """Register `--dataset-uuid` on a stage script's parser or arg group."""
+    group.add_argument(
+        '--dataset-uuid', type=dataset_uuid_arg, default=None,
+        help='UUID for the output dataset, as the submitter recorded it in '
+             'hercdb (default: mint a new one)')
+
+
 def initial_metadata(
     *,
     dataset_type: str,
@@ -614,12 +636,18 @@ def initial_metadata(
     slurm_node: str,
     uber_job_id: Optional[str],
     stage: Optional[str] = None,
+    dataset_uuid: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """Open a dataset's record.
+
+    `dataset_uuid` is the UUID the submitter minted and sent to hercdb. A
+    standalone run has none and gets a fresh one.
+    """
     git = git_info()
     return {
         'schema_version': SCHEMA_VERSION,
         'dataset_type': dataset_type,
-        'uuid': str(_uuid.uuid4()),
+        'uuid': dataset_uuid or new_dataset_uuid(),
         'created_at': now_utc_iso(),
         'completed_at': None,
         'duration_seconds': None,

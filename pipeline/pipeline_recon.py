@@ -1042,6 +1042,7 @@ def build_parser() -> argparse.ArgumentParser:
     # is for a standalone run, which has no object name to hand.
     env_args.add_argument('--processed-root', type=Path,
                           default=_LAYOUT.processed_dir(PROCESSED_TYPE_PGS))
+    pipeline_meta.add_dataset_uuid_arg(env_args)
 
     cnt_args = parser.add_argument_group('containers')
     cnt_args.add_argument('--pgs-container', type=Path, default=None,
@@ -1959,6 +1960,7 @@ def build_initial_metadata(job: ReconJob, stage: Optional[str]):
         slurm_node=SLURM_NODE_NAME,
         uber_job_id=UBER_JOB_ID,
         stage=stage,
+        dataset_uuid=args.dataset_uuid,
     )
 
 

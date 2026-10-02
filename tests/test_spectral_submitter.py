@@ -29,7 +29,8 @@ import pytest
 
 pytestmark = pytest.mark.pipeline
 
-from conftest import FakeBackend, FakeGlobusConfig, FakeSbatch, make_layout
+from conftest import (FakeBackend, FakeGlobusConfig, FakeSbatch, make_layout,
+                      requests_gpu)
 
 try:
     import pipeline_spectral
@@ -132,7 +133,7 @@ def test_every_job_is_cpu_only(queue):
     for args in fake.calls:
         assert args[:4] == ['-A', queue.layout.profile.cpu_account,
                             '-p', 'cpu-part']
-        assert not [a for a in args if a.startswith('--gres')]
+        assert not requests_gpu(args)
 
 
 def test_the_raw_dataset_is_staged_and_read_from_under_dailies_spectral(queue):
@@ -239,8 +240,17 @@ def test_one_spec_process_is_recorded_with_the_path_hercdb_gave_us(queue):
     # metadata.json's parents[].path. The input path goes back to hercdb exactly
     # as recorded -- unlike the transfer/stage paths above, which the
     # Dailies/Spectral shim re-roots -- or the dataset lookup misses.
-    assert stages_to_record == [
-        ('SPEC', [RAW_PATH], config['spec_out_path'], '1002')]
+    (*fields, _dataset_uuid), = stages_to_record
+    assert fields == ['SPEC', [RAW_PATH], config['spec_out_path'], '1002']
+
+
+def test_the_spec_job_writes_the_dataset_uuid_hercdb_was_given(queue):
+    # Minted at submit so hercdb has it before the job runs; the job must put
+    # the same one in metadata.json or the two records name different datasets.
+    fake, _config, recorded = queue()
+    (_id, _artifact, _start, ((*_, dataset_uuid),)), = recorded
+    args = fake.by_job_name('spec')
+    assert args[args.index('--dataset-uuid') + 1] == dataset_uuid
 
 
 def test_nothing_is_recorded_when_recording_is_off(queue):

@@ -123,9 +123,9 @@ which `'exists'` would skip, handing a truncated input to the next stage.
 ## hercdb
 
 The submit scripts look up samples/datasets and record the pipelines they submit.
-Requires `educelab-hercdb>=0.3.8,<0.4`; `_hercdb_compat.py` enforces that at
+Requires `educelab-hercdb>=0.3.9,<0.4`; `_hercdb_compat.py` enforces that at
 startup. With the default `client` backend the serving host must also be on
-`v0.3.8` — the local pin governs only `direct`, and **nothing checks the server's
+`v0.3.9` — the local pin governs only `direct`, and **nothing checks the server's
 version**, so a stale serving host fails quietly rather than at startup.
 
 The floor was 0.3.5 for the registration and webify submitters' sake, in two
@@ -136,7 +136,8 @@ nothing. 0.3.5 then records a REG or WEB process whose inputs came from an
 earlier pipeline — which is *every* run of either, since each mints a fresh
 `uber_job_id` with one stage in it. Before it, those pipelines queued fine but
 hercdb recorded nothing, and a headless batch exited `1` on a clean run. 0.3.8
-takes the pipeline `version` described below. The other tools work against
+takes the pipeline `version` and 0.3.9 the output dataset UUID, both described
+below. The other tools work against
 anything `>=0.3.0`; the floor is shared because the version guard is.
 
 Two earlier steps the autoqueue depends on: 0.3.2 added the `notes` field that
@@ -147,8 +148,8 @@ route by `proc_type`, which is what gives PGS a work-list at all.
 
 **Upgrade the server and this venv before raising the floor here.**
 `check_hercdb_version()` runs in every dispatcher tick — `spectral_autoqueue`,
-`recon_autoqueue`, and `reg_autoqueue`/`web_autoqueue` through
-`processed_autoqueue.main()` — and in `hercdb_status._report()` inside every
+`recon_autoqueue`, `deploy_autoqueue`, and `reg_autoqueue`/`web_autoqueue`
+through `processed_autoqueue.main()` — and in `hercdb_status._report()` inside every
 stage job of every running pipeline, so a floor above what is installed turns
 each of those into a hard exit.
 
@@ -181,6 +182,14 @@ validates the format at the REST boundary and a malformed one is a `422`, which
 `_record_pipeline()` reports as a warning like any other recording failure.
 Pipelines recorded before 0.3.8 have no version and read back as `null`; they were
 all `2.0.0`, and nothing backfills them.
+
+Each process also carries its output's dataset UUID. The submitter mints it,
+sends it as `output_dataset_uuid`, and passes it to the stage job as
+`--dataset-uuid`, so the hercdb record and the output's `metadata.json` carry the
+same UUID from submission on, including for runs that later fail. A stage script
+run standalone mints its own. A pre-0.3.9 server drops the field without
+complaint; hercdb's `migrate_dataset_uuids.py` backfills those datasets from
+their `metadata.json`.
 
 `--no-record-pipeline` skips recording; `--dry-run` implies that, so a dry
 run has no side effects. `--dry-run --record-pipeline` exercises the write path
@@ -298,10 +307,54 @@ catalog files from the webify outputs, in the same shapes.
 the directories of any retracted objects. Each object's `--delete` is scoped to
 its own directory, which is what collects the previous generation's hashed
 assets when a rebuilt object replaces one. Retracting an object that isn't
-deployed is a no-op, so a repeated retraction is safe. More than
+deployed is a no-op, so a repeated retraction is safe. Every rsync and removal in
+a run shares one ssh login (`ControlMaster`), since the data host resets
+connections that arrive too fast. A dropped connection (rsync's socket,
+protocol or timeout errors, or ssh's 255) is retried up to three times, 30 s,
+60 s and 120 s apart, before the job fails. More than
 `--max-retract` (default 10) deployed objects in one run is refused before
 anything happens, since a work-list that shrank by accident looks exactly like
 a mass retraction.
+
+### Deploy dispatcher
+
+`deploy_autoqueue.py`, driven every six hours by `deploy_dispatch.sh` under
+scrontab (the install block is in the wrapper), keeps the catalog in step with
+hercdb without an operator. Each tick is a reconciliation. It builds the whole
+desired catalog, one dataset per artifact, diffs that against `deployed.json`,
+and queues a single chain to close all of the gap (`--limit N` caps it): a staging transfer from the archive, then
+`pipeline_deploy.py --skip-invalid` over the batch.
+
+- **Which dataset is a stand-in:** each artifact's newest usable `WebProcessed`
+  dataset, the one the interactive picker would offer first. A curated
+  "primary" dataset from hercdb is meant to replace it, and `wanted()` is the
+  one function that changes when it does.
+- **One live object per artifact.** A newer dataset normally keeps its object
+  id and overwrites the old one in place. If the id changes (a hand-run under
+  another name), the old object is retracted in the same run. A deployed object
+  whose artifact no longer has a usable dataset is retracted too.
+- **Mass retractions are held.** If a tick would retract more than
+  `--max-retract`'s default, or more than a fifth of the live catalog, it
+  retracts nothing that tick. It also holds back any replacement that depends on
+  one of those retractions. It writes the ids to
+  `deploy-autoqueue.held-retractions` in the shared dir, which is itself a
+  `--retract-file`. Check that list against hercdb, then release it by hand
+  with `python3 pipeline_deploy.py --retract-file <that file> --max-retract <n>`.
+  After that the next tick finds nothing to hold and deletes the file.
+- **A failed fetch, or an empty list over a live catalog, skips the tick** and
+  exits nonzero rather than reading as "retract everything".
+- **One chain at a time.** A tick that finds its last chain still in squeue does
+  nothing, since `deployed.json` hasn't moved yet.
+- **Failures are capped.** A dataset queued `--retry-cap` times (default 3)
+  without being published is parked in the ledger until `--retry <path>`, or
+  `--retry-all` for every dataset not yet in `deployed.json` at once. Either
+  applies only to the tick it is passed to.
+  `--skip-invalid` keeps one malformed dataset from failing the rest of its
+  batch.
+
+Its ledger and heartbeat are `deploy-autoqueue.jsonl` and
+`deploy-autoqueue.heartbeat` in the shared dir, the same as the other
+dispatchers. It writes nothing back to hercdb.
 
 ## Cut-down submitters
 

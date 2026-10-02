@@ -32,6 +32,7 @@ from educelab.hpc.slurm import add_cwd_to_path
 # add cwd to path so the local cluster/common modules import under slurm
 add_cwd_to_path()
 import cluster
+import metadata as pipeline_meta
 # The publish rule lives with the script that applies it, so this submitter can
 # never decide a run publishes when the stage job would not.
 import pipeline_spectral
@@ -319,7 +320,8 @@ def queue_pipeline(pipeline_name, spec, group_title, item_title,
         id_log = (layout.shared_dir / f'{uber_job_id}.id').open('w')
 
     queue = uber.StageQueue(uber_job_id, cpu_job_args, id_log, dry_run,
-                            layout.log_dir)
+                            layout.log_dir,
+                            gpu_gres=profile.gpu_gres)
 
     # Stage data
     spec_rel_path = raw_dataset_path(spec['path'], REL_RAW_DIR_SPEC)
@@ -331,6 +333,8 @@ def queue_pipeline(pipeline_name, spec, group_title, item_title,
 
     # Queue spectral enhancement job
     config['spec_out_path'] = str(spec_out_path)
+    # Minted here rather than by the job so hercdb has it from submission on.
+    spec_uuid = pipeline_meta.new_dataset_uuid()
     spec_id = queue.stage(
         'spec', 'Spectral enhancement',
         ['pipeline_spectral.py',
@@ -339,6 +343,7 @@ def queue_pipeline(pipeline_name, spec, group_title, item_title,
          # --processed-root default is for standalone runs only.
          '--processed-root', str(data_dir / spec_out_path.parent),
          '-n', spec_out_path.name,
+         '--dataset-uuid', spec_uuid,
          '--spec-an-container', str(spec_an_c),
          *config['stages']['spec']['flags']],
         deps=[tx_id], enabled=run_spec, out_name=spec_out_path.name)
@@ -374,7 +379,8 @@ def queue_pipeline(pipeline_name, spec, group_title, item_title,
         stages_to_record = []
         if run_spec:
             stages_to_record.append(
-                ('SPEC', [spec['path']], str(spec_out_path), spec_id))
+                ('SPEC', [spec['path']], str(spec_out_path), spec_id,
+                 spec_uuid))
         uber._record_pipeline(uber_job_id, artifact_uuid, now.isoformat(),
                               stages_to_record)
 

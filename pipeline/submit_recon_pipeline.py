@@ -30,6 +30,7 @@ from educelab.hpc.slurm import add_cwd_to_path
 # add cwd to path so the local cluster/common modules import under slurm
 add_cwd_to_path()
 import cluster
+import metadata as pipeline_meta
 # The recon stage table lives with the script that runs it, so this submitter
 # can never size or chain a job whose stage range pipeline_recon.py would not
 # run -- the same reason the uber submitter imports it.
@@ -430,7 +431,8 @@ def queue_pipeline(pipeline_name, pgs, group_title, item_title,
         id_log = (layout.shared_dir / f'{uber_job_id}.id').open('w')
 
     queue = uber.StageQueue(uber_job_id, cpu_job_args, id_log, dry_run,
-                            layout.log_dir)
+                            layout.log_dir,
+                            gpu_gres=profile.gpu_gres)
 
     # Stage data
     pgs_rel_path = raw_dataset_path(pgs['path'], REL_RAW_DIR_PGS)
@@ -446,6 +448,8 @@ def queue_pipeline(pipeline_name, pgs, group_title, item_title,
     # pgs_id is the last stage's id -- the job that publishes the dataset -- so
     # the archive depends on it and it is the id recorded for the PGS process.
     config['pgs_out_path'] = str(pgs_out_path)
+    # Minted here rather than by the job so hercdb has it from submission on.
+    pgs_uuid = pipeline_meta.new_dataset_uuid()
     pgs_id = None
     if run_pgs:
         stage_ids, sentinel_id = uber.submit_recon_chain(
@@ -457,6 +461,7 @@ def queue_pipeline(pipeline_name, pgs, group_title, item_title,
                 # inside the dataset ({name}.obj, {name}_depth.tif, ...).
                 '--processed-root', str(data_dir / pgs_out_path.parent),
                 '-n', pgs_out_path.name,
+                '--dataset-uuid', pgs_uuid,
                 '--pgs-container', str(pgs_recon_c),
                 '--rt-container', str(rt_c),
                 *config['stages']['pgs']['flags'],
@@ -510,7 +515,7 @@ def queue_pipeline(pipeline_name, pgs, group_title, item_title,
         stages_to_record = []
         if run_pgs:
             stages_to_record.append(
-                ('PGS', [pgs['path']], str(pgs_out_path), pgs_id))
+                ('PGS', [pgs['path']], str(pgs_out_path), pgs_id, pgs_uuid))
         uber._record_pipeline(uber_job_id, artifact_uuid, now.isoformat(),
                               stages_to_record)
 

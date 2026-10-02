@@ -18,7 +18,9 @@ The two callbacks:
                         pipeline has nothing to check.
     stage_graph(ctx) -> (publish_id, covered_ids). Queues the pipeline's own
                         work; returns the id of the job that publishes the
-                        dataset, and every id the sentinel must cover.
+                        dataset, and every id the sentinel must cover. Passes
+                        `--dataset-uuid ctx.dataset_uuid` to that job, which is
+                        the UUID the hercdb record carries.
 """
 import sys
 import uuid
@@ -30,6 +32,7 @@ from typing import Callable, Optional
 from prompt_toolkit import print_formatted_text as print_fmt, HTML
 
 import cluster
+import metadata as pipeline_meta
 import submit_uber_pipeline as uber
 from common import Layout, processed_rel_dir, raw_dataset_path
 from pipelines import PipelineKind
@@ -51,6 +54,7 @@ class Ctx:
     containers: dict                 # container name -> resolved .sif path
     input_paths: dict                # InputSpec.key -> data-root-relative Path
     use_gpu: bool = False
+    dataset_uuid: str = None
     staging_id: object = None
     preflight: object = None
 
@@ -189,7 +193,8 @@ def queue_one(kind: PipelineKind, pipeline_name, inputs, group_title,
     ctx = Ctx(kind=kind, config=config, layout=layout, uber_job_id=uber_job_id,
               ts=ts, dry_run=dry_run, cpu_job_args=cpu_job_args,
               gpu_job_args=gpu_job_args, queue=None, out_path=out_path,
-              containers=containers, input_paths=input_paths, use_gpu=use_gpu)
+              containers=containers, input_paths=input_paths, use_gpu=use_gpu,
+              dataset_uuid=pipeline_meta.new_dataset_uuid())
 
     # The last chance to bail, and deliberately before the id log below.
     if preflight is not None:
@@ -200,7 +205,8 @@ def queue_one(kind: PipelineKind, pipeline_name, inputs, group_title,
         id_log = (layout.shared_dir / f'{uber_job_id}.id').open('w')
 
     ctx.queue = uber.StageQueue(uber_job_id, cpu_job_args, id_log, dry_run,
-                                layout.log_dir)
+                                layout.log_dir,
+                                gpu_gres=profile.gpu_gres)
 
     staged = [input_paths[spec.key] for spec in kind.inputs]
     ctx.staging_id = ctx.queue.stage(
@@ -265,7 +271,7 @@ def queue_one(kind: PipelineKind, pipeline_name, inputs, group_title,
             stages_to_record.append(
                 (kind.proc_type,
                  [inputs[spec.key]['path'] for spec in kind.inputs],
-                 str(out_path), publish_id))
+                 str(out_path), publish_id, ctx.dataset_uuid))
         uber._record_pipeline(uber_job_id, artifact_uuid, now.isoformat(),
                               stages_to_record)
 
