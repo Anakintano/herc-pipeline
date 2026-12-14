@@ -46,6 +46,7 @@ from _hercdb_compat import check_hercdb_version
 # The uber submitter owns the shared machinery. Module-qualified for the
 # package-internal helpers (leading underscore), imported by name for the rest.
 import submit_uber_pipeline as uber
+from submit_pipeline import queue_archive, success_status
 from submit_uber_pipeline import (SPECTRAL_RAW,
                                   build_pipelines, object_name, print_pipelines,
                                   prompt_add_item, prompt_names,
@@ -335,26 +336,27 @@ def queue_pipeline(pipeline_name, spec, group_title, item_title,
     config['spec_out_path'] = str(spec_out_path)
     # Minted here rather than by the job so hercdb has it from submission on.
     spec_uuid = pipeline_meta.new_dataset_uuid()
-    spec_id = queue.stage(
-        'spec', 'Spectral enhancement',
-        ['pipeline_spectral.py',
-         '-i', str(data_dir / spec_rel_path),
-         # The submitter owns the published location; the stage's own
-         # --processed-root default is for standalone runs only.
-         '--processed-root', str(data_dir / spec_out_path.parent),
-         '-n', spec_out_path.name,
-         '--dataset-uuid', spec_uuid,
-         '--spec-an-container', str(spec_an_c),
-         *config['stages']['spec']['flags']],
-        deps=[tx_id], enabled=run_spec, out_name=spec_out_path.name)
+    # Reports `archiving` while an archive job follows it.
+    with success_status('archiving' if run_archive else None):
+        spec_id = queue.stage(
+            'spec', 'Spectral enhancement',
+            ['pipeline_spectral.py',
+             '-i', str(data_dir / spec_rel_path),
+             # The submitter owns the published location; the stage's own
+             # --processed-root default is for standalone runs only.
+             '--processed-root', str(data_dir / spec_out_path.parent),
+             '-n', spec_out_path.name,
+             '--dataset-uuid', spec_uuid,
+             '--spec-an-container', str(spec_an_c),
+             *config['stages']['spec']['flags']],
+            deps=[tx_id], enabled=run_spec, out_name=spec_out_path.name)
 
-    # Data archive job
-    msg = 'Archive spectral enhancements'
-    queue.stage(
-        'archive', msg,
-        uber._transfer_args(profile.cluster_endpoint, profile.archive_endpoint,
-                            f'{msg} ({uber_job_id})', [spec_out_path]),
-        deps=[spec_id], enabled=run_archive and spec_id is not None)
+    # Data archive job: verifies, deletes the published and staged copies from
+    # scratch, then reports SPEC completed.
+    queue_archive(queue, layout, 'Archive spectral enhancements', 'SPEC',
+                  spec_out_path, spec_id,
+                  enabled=run_archive and spec_id is not None,
+                  delete_inputs=[spec_rel_path] if run_staging else ())
 
     if not dry_run:
         id_log.close()

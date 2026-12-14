@@ -5,10 +5,10 @@ The registration counterpart to `recon_autoqueue.py`: a selection policy plus th
 throttling that makes running it on a schedule safe. It adds nothing to
 `submit_registration_pipeline.py` and changes no line of it.
 
-**What makes an artifact ready** is `worklist.candidates()`, not a hercdb query:
-REG consumes two *published* datasets, and hercdb's work-list walks raw scans. An
-artifact qualifies when a usable `PGSProcessed` and a usable `SpectralProcessed`
-both exist and no usable `Registered` does yet.
+**What makes an artifact ready** is hercdb's REG work-list (`worklist.candidates()`,
+server-side since hercdb 0.3.12): an artifact qualifies when a usable
+`PGSProcessed` and a usable `SpectralProcessed` both exist and no usable
+`Registered` does yet.
 
 **The retry cap is 1, for the same second reason it is in recon.** `attempts`
 counts every REG Process whatever its status, so a registration someone launched
@@ -18,7 +18,7 @@ is a design change rather than a throttle adjustment.
 
 **The throttle is deliberately small, because REG cannot outrun recon.** It eats
 recon's output: 20 reconstructions in flight over ~4.4 hours complete ~4.5
-datasets/hour, while one registration at ~12 minutes (Seth's figure) does 5/hour
+datasets/hour, while one registration at ~12 minutes (an estimate) does 5/hour
 by itself. A single concurrent run therefore keeps pace with everything recon can
 feed it, and once the backlog is gone this dispatcher idles most of the time.
 
@@ -28,12 +28,12 @@ ECC's ceiling (~19 concurrent by CPU, per `recon_autoqueue`'s arithmetic). A poo
 of 4 holds ~64 cores at peak against recon's ~330. Raising it buys a backlog
 cleared a day sooner and costs the thing that actually gates the campaign.
 
-The ~12 minutes is Seth's figure for the pipeline, not a tick this dispatcher has
+The ~12 minutes is an estimate for the pipeline, not a tick this dispatcher has
 timed; the first day's ledger is what to set these from.
 
-**Nothing here reclaims scratch.** Registration outputs are small and the archive
-transfer to Seagate runs as the pipeline's own last stage; if scratch does fill,
-the reclaim pass in `autoqueue` is what to reach for.
+**Nothing here frees scratch.** Each pipeline's archive job deletes its output
+and staged inputs once they are verified on Seagate
+(`submit_pipeline.queue_archive`).
 """
 import sys
 

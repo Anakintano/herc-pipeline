@@ -307,10 +307,9 @@ STAGE_RESOURCES = {
     'spec': {'time': '00:10:00', 'cpus': 16},
     'reg': {'time': '02:00:00', 'cpus': 16},
     'webify': {'time': '00:30:00', 'cpus': 16},
-    'archive': {'time': '00:20:00'},
-    # Read by autoqueue.reclaim(), which queues pipeline_cleanup.py on its own
-    # schedule rather than as a stage of any pipeline.
-    'cleanup': {'time': '00:20:00'},
+    # Transfer, checksum verification and the scratch delete, for up to ~33 GB
+    # (a PGS output). Unmeasured; size it from the first runs' logs.
+    'archive': {'time': '04:00:00'},
     # deploy_autoqueue.py's chain. Longer than a pipeline's own staging, since
     # one chain carries every dataset that changed since the last tick.
     'deploy-stage': {'time': '02:00:00'},

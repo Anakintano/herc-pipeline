@@ -5,7 +5,7 @@
 `PipelineKind` descriptor and two callbacks. What is left is the same for all
 four pipelines: the cluster and allocation resolution, the config and its stages
 projection, the output path, container resolution, the id log, the staging
-transfer, the archive transfer, the cleanup job, the failure sentinel and the
+transfer, the archive gate (`queue_archive`), the failure sentinel and the
 hercdb record.
 
 **A submitter submits; it never chooses what to submit.** Nothing here knows
@@ -22,8 +22,11 @@ The two callbacks:
                         `--dataset-uuid ctx.dataset_uuid` to that job, which is
                         the UUID the hercdb record carries.
 """
+import json
+import os
 import sys
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime as dt, timezone as tz
 from pathlib import Path
@@ -69,7 +72,75 @@ class Ctx:
 
 def stage_keys(kind: PipelineKind) -> tuple:
     """The config stage keys every pipeline has, in dependency order."""
-    return ('staging', kind.key, 'archive', 'cleanup')
+    return ('staging', kind.key, 'archive')
+
+
+# --------------------------------------------------------------------------
+# the archive gate
+# --------------------------------------------------------------------------
+#
+# A stage's output counts as `completed` only once its archive copy is
+# verified. The producing job reports `archiving`; the archive job verifies the
+# transfer, deletes the scratch copies, then reports `completed`. Deleting
+# before reporting means nothing gated on `completed` can stage into a path
+# that is about to be deleted.
+
+ARCHIVE_RECORD_SUFFIX = '.archive.json'
+
+
+@contextmanager
+def success_status(status):
+    """Jobs queued inside this report `status` on success, not `completed`.
+
+    `--export=ALL` copies the environment at sbatch time, so this reaches only
+    the jobs queued inside the block. None leaves the default.
+    """
+    from hercdb_status import SUCCESS_STATUS_ENV
+    old = os.environ.pop(SUCCESS_STATUS_ENV, None)
+    if status:
+        os.environ[SUCCESS_STATUS_ENV] = status
+    try:
+        yield
+    finally:
+        os.environ.pop(SUCCESS_STATUS_ENV, None)
+        if old is not None:
+            os.environ[SUCCESS_STATUS_ENV] = old
+
+
+def archive_record_path(shared_dir, uber_job_id) -> Path:
+    return Path(shared_dir) / f'{uber_job_id}{ARCHIVE_RECORD_SUFFIX}'
+
+
+def write_archive_record(shared_dir, uber_job_id, **record):
+    """Save what `archive_sweep.py` needs to queue this archive job again."""
+    path = archive_record_path(shared_dir, uber_job_id)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps({'uber_job_id': uber_job_id, **record},
+                              indent=2) + '\n')
+    os.replace(tmp, path)
+
+
+def queue_archive(queue, layout, label, proc_type, out_path, publish_id,
+                  enabled, delete_inputs=()):
+    """Queue the archive gate for `out_path`, afterok `publish_id`.
+
+    Once the transfer is verified it deletes `out_path` and `delete_inputs` (the
+    staged inputs) from scratch and reports `proc_type` completed. A failure
+    leaves the Process `archiving` and everything on scratch. Returns the job id.
+    """
+    profile = layout.profile
+    cmd = uber._transfer_args(
+        profile.cluster_endpoint, profile.archive_endpoint,
+        f'{label} ({queue.uber_job_id})', [out_path],
+        proc_type=proc_type, report_archived=True,
+        delete_after=[out_path, *delete_inputs])
+    job_id = queue.stage('archive', label, cmd, deps=[publish_id],
+                         enabled=enabled)
+    if job_id is not None and not queue.dry_run:
+        write_archive_record(layout.shared_dir, queue.uber_job_id,
+                             proc_type=proc_type, label=label,
+                             out_path=str(out_path), cmd=cmd)
+    return job_id
 
 
 def queue_one(kind: PipelineKind, pipeline_name, inputs, group_title,
@@ -146,15 +217,11 @@ def queue_one(kind: PipelineKind, pipeline_name, inputs, group_title,
     config['stages'] = {k: given.get(k, {'enabled': True, 'flags': []})
                         for k in stage_keys(kind)}
 
-    # --keep-staged is written into the config rather than held beside it, so a
-    # saved batch records the run it describes.
-    if keep_staged:
-        config['stages']['cleanup']['enabled'] = False
+    config['keep_staged'] = keep_staged
 
     run_staging = config['stages']['staging']['enabled']
     run_main = config['stages'][kind.key]['enabled']
     run_archive = config['stages']['archive']['enabled']
-    run_cleanup = config['stages']['cleanup']['enabled']
 
     # The producing stage is the whole point of the pipeline; unlike the uber
     # submitter there is nothing to reuse a disabled one for. Only a hand-edited
@@ -219,37 +286,20 @@ def queue_one(kind: PipelineKind, pipeline_name, inputs, group_title,
     config[f'{kind.key}_out_path'] = str(out_path)
     publish_id, covered_ids = (None, [])
     if run_main:
-        publish_id, covered_ids = stage_graph(ctx)
+        with success_status('archiving' if run_archive else None):
+            publish_id, covered_ids = stage_graph(ctx)
 
-    msg = kind.archive_label
-    archive_id = ctx.queue.stage(
-        'archive', msg,
-        uber._transfer_args(profile.cluster_endpoint, profile.archive_endpoint,
-                            f'{msg} ({uber_job_id})', [out_path],
-                            proc_type=kind.proc_type, report_label='archive'),
-        deps=[publish_id], enabled=run_archive and publish_id is not None)
+    queue_archive(ctx.queue, layout, kind.archive_label, kind.proc_type,
+                  out_path, publish_id,
+                  enabled=run_archive and publish_id is not None,
+                  delete_inputs=staged if run_staging and not keep_staged else ())
 
-    # Delete the staged raw, once the archive proves it is on Seagate. Needs
-    # something staged to delete and an archive edge to hang from.
-    ctx.queue.stage(
-        'cleanup', 'Staged data cleanup',
-        ['pipeline_cleanup.py',
-         '--mark-archived', str(out_path),
-         '--proc-type', kind.proc_type,
-         *(str(p) for p in staged)],
-        deps=[archive_id],
-        enabled=run_cleanup and run_staging and archive_id is not None)
-
-    # Over every job that reports this proc_type -- both transfers included, so a
-    # hard kill in either is reported rather than leaving the Process at
-    # `submitted` forever.
-    #
-    # Cleanup is left out of its deps: a failure in the jobs below means the
-    # dataset is not processed and archived, so PGS=failed correctly re-queues
-    # it. Failure to clean up is an exception: it will not be re-queued.
+    # Over the staging and producing jobs, so a hard kill in either is reported
+    # rather than leaving the Process at `submitted` forever. Not the archive:
+    # its output exists, so its failure must leave the Process `archiving`.
     sentinel_id = uber.submit_failure_sentinel(
         ctx.queue.submit, uber_job_id, kind.proc_type,
-        [ctx.staging_id, *covered_ids, archive_id],
+        [ctx.staging_id, *covered_ids],
         cpu_job_args, layout.log_dir, notes=uber.HARD_KILL_NOTE,
         if_unreported=True)
     if sentinel_id is not None:

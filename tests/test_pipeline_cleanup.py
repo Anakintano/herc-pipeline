@@ -1,4 +1,4 @@
-"""Tests for the staged-data cleanup job.
+"""Tests for the scratch cleanup (`delete_paths` and its script).
 
 This is the one job in the system whose whole purpose is deleting, so most of
 these pin what it *refuses* to do: paths outside the data root, parents of real
@@ -7,7 +7,7 @@ datasets, and -- structurally -- any contact with hercdb.
 Skipped when the pipeline extra isn't installed, since it imports educelab-hpc.
 """
 import ast
-import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -27,7 +27,7 @@ except ImportError as e:  # pragma: no cover - depends on the installed extras
 def layout(tmp_path, monkeypatch):
     """A Layout rooted in tmp_path, installed as the module's own."""
     lo = make_layout(tmp_path)
-    monkeypatch.setattr(pipeline_cleanup, '_LAYOUT', lo)
+    monkeypatch.setattr(pipeline_cleanup, 'load_profile', lambda: lo.profile)
     lo.data_dir.mkdir(parents=True, exist_ok=True)
     return lo
 
@@ -118,98 +118,56 @@ def test_dry_run_deletes_nothing(layout, monkeypatch):
     assert ds.exists()
 
 
-def test_dry_run_writes_no_marker(layout, monkeypatch):
-    make_dataset(layout.data_dir)
-    monkeypatch.setattr(pipeline_cleanup, 'UBER_JOB_ID', 'uber-test')
-    run(['-n', '--mark-archived', 'Processed/PHerc1049/PGS/out',
-         '--proc-type', 'PGS', 'Dailies/20230222/ds_x'], monkeypatch)
-    assert not list(layout.shared_dir.glob('*.archived'))
+def test_a_failed_delete_exits_nonzero_and_keeps_going(layout, monkeypatch):
+    first = make_dataset(layout.data_dir, rel='Dailies/20230222/ds_a')
+    second = make_dataset(layout.data_dir, rel='Dailies/20230222/ds_b')
+    real_remove = pipeline_cleanup.remove
+
+    def flaky(target, logger):
+        if target.name == 'ds_a':
+            raise OSError('lustre said no')
+        return real_remove(target, logger)
+
+    monkeypatch.setattr(pipeline_cleanup, 'remove', flaky)
+    with pytest.raises(SystemExit) as e:
+        run(['Dailies/20230222/ds_a', 'Dailies/20230222/ds_b'], monkeypatch)
+    assert e.value.code == 1
+    assert first.exists()
+    assert not second.exists()
 
 
 # --------------------------------------------------------------------------
-# the marker
+# delete_paths, as the archive job calls it
 # --------------------------------------------------------------------------
 
-def test_marker_records_path_type_and_time(layout, monkeypatch):
+LOG = logging.getLogger('test')
+
+
+def test_delete_paths_returns_what_failed(layout, monkeypatch):
     make_dataset(layout.data_dir)
-    monkeypatch.setattr(pipeline_cleanup, 'UBER_JOB_ID', 'uber-test')
-    out = 'Processed/PHerc1049/PGS/PHerc1049Cr11_recon_20260825_041932'
-    run(['--mark-archived', out, '--proc-type', 'PGS',
-         'Dailies/20230222/ds_x'], monkeypatch)
-
-    marker = layout.shared_dir / 'uber-test.archived'
-    payload = json.loads(marker.read_text())
-    assert payload['output_path'] == out
-    assert payload['proc_type'] == 'PGS'
-    assert payload['uber_job_id'] == 'uber-test'
-    assert payload['archived_at']
-
-
-def test_marker_write_leaves_no_temp_file(layout, monkeypatch):
-    """Written via os.replace so the reclaimer cannot read one half-written."""
-    make_dataset(layout.data_dir)
-    monkeypatch.setattr(pipeline_cleanup, 'UBER_JOB_ID', 'uber-test')
-    run(['--mark-archived', 'Processed/x/PGS/out', '--proc-type', 'PGS',
-         'Dailies/20230222/ds_x'], monkeypatch)
-    assert not list(layout.shared_dir.glob('*.tmp'))
-
-
-def test_marker_is_written_before_the_deletes(layout, monkeypatch):
-    """A delete that fails must still leave the record that data is archived."""
-    make_dataset(layout.data_dir)
-    monkeypatch.setattr(pipeline_cleanup, 'UBER_JOB_ID', 'uber-test')
 
     def boom(target, logger):
         raise OSError('lustre said no')
 
     monkeypatch.setattr(pipeline_cleanup, 'remove', boom)
-    with pytest.raises(SystemExit) as e:
-        run(['--mark-archived', 'Processed/x/PGS/out', '--proc-type', 'PGS',
-             'Dailies/20230222/ds_x'], monkeypatch)
-    assert e.value.code == 1
-    assert (layout.shared_dir / 'uber-test.archived').is_file()
+    failed = pipeline_cleanup.delete_paths(['Dailies/20230222/ds_x'], LOG)
+    assert failed == [str((layout.data_dir / 'Dailies/20230222/ds_x').resolve())]
 
 
-def test_marker_failure_does_not_stop_the_deletes(layout, monkeypatch):
-    """The two halves fail independently, in both directions."""
-    ds = make_dataset(layout.data_dir)
-    monkeypatch.setattr(pipeline_cleanup, 'UBER_JOB_ID', 'uber-test')
-
-    def boom(*a, **k):
-        raise OSError('read-only shared dir')
-
-    monkeypatch.setattr(pipeline_cleanup, 'write_marker', boom)
-    with pytest.raises(SystemExit) as e:
-        run(['--mark-archived', 'Processed/x/PGS/out', '--proc-type', 'PGS',
-             'Dailies/20230222/ds_x'], monkeypatch)
-    assert e.value.code == 1
-    assert not ds.exists()
+def test_delete_paths_refuses_everything_if_one_path_is_bad(layout):
+    good = make_dataset(layout.data_dir)
+    failed = pipeline_cleanup.delete_paths(
+        ['Dailies/20230222/ds_x', 'Processed'], LOG)
+    assert failed == ['Dailies/20230222/ds_x', 'Processed']
+    assert good.exists()
 
 
-def test_mark_archived_requires_a_proc_type(layout, monkeypatch):
-    make_dataset(layout.data_dir)
-    monkeypatch.setattr(pipeline_cleanup, 'UBER_JOB_ID', 'uber-test')
-    with pytest.raises(SystemExit):
-        run(['--mark-archived', 'Processed/x/PGS/out',
-             'Dailies/20230222/ds_x'], monkeypatch)
-
-
-def test_mark_archived_requires_an_uber_job_id(layout, monkeypatch):
-    """The marker is named for the pipeline; without an id it cannot be."""
-    make_dataset(layout.data_dir)
-    monkeypatch.setattr(pipeline_cleanup, 'UBER_JOB_ID', None)
-    with pytest.raises(SystemExit):
-        run(['--mark-archived', 'Processed/x/PGS/out', '--proc-type', 'PGS',
-             'Dailies/20230222/ds_x'], monkeypatch)
-
-
-def test_the_reclaimer_case_deletes_without_a_marker(layout, monkeypatch):
-    """Its second caller acts on markers rather than writing them."""
-    ds = make_dataset(layout.data_dir,
-                      rel='Processed/PHerc1049/PGS/out_recon_1')
-    run(['Processed/PHerc1049/PGS/out_recon_1'], monkeypatch)
-    assert not ds.exists()
-    assert not list(layout.shared_dir.glob('*.archived'))
+def test_delete_paths_removes_output_and_staged_inputs(layout):
+    out = make_dataset(layout.data_dir, rel='Processed/PHerc1049/PGS/out_1')
+    staged = make_dataset(layout.data_dir)
+    assert pipeline_cleanup.delete_paths(
+        ['Processed/PHerc1049/PGS/out_1', 'Dailies/20230222/ds_x'], LOG) == []
+    assert not out.exists() and not staged.exists()
 
 
 # --------------------------------------------------------------------------
@@ -219,10 +177,10 @@ def test_the_reclaimer_case_deletes_without_a_marker(layout, monkeypatch):
 def test_nothing_here_imports_hercdb():
     """Load-bearing, not incidental.
 
-    `report_stage` is last-writer-wins on `(pipeline_id, proc_type)`, and this
-    job runs after `finish` wrote `PGS=completed`. A failure reported from here
-    would put the dataset back on the dispatcher's work-list and buy a duplicate
-    reconstruction. Pinned as an import check so it cannot be added by accident.
+    `report_stage` is last-writer-wins on `(pipeline_id, proc_type)`. A failure
+    reported from here would put the dataset back on the dispatcher's work-list
+    and buy a duplicate reconstruction. Pinned as an import check so it cannot
+    be added by accident.
     """
     tree = ast.parse(Path(pipeline_cleanup.__file__).read_text())
     imported = set()

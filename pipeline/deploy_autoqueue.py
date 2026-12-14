@@ -8,7 +8,7 @@ deploy job that closes the difference. The deploy job stays mechanical and never
 reads hercdb; everything that needs the whole picture happens here.
 
 **Selection is a stand-in.** An artifact's dataset is its newest usable
-`WebProcessed`, the one Seth's interactive picker would put first
+`WebProcessed`, the one the interactive submitter's picker would put first
 (`worklist.newest_usable`). The plan is for hercdb to name a curated primary
 dataset per artifact instead; when it does, `wanted()` is the one function to
 replace.

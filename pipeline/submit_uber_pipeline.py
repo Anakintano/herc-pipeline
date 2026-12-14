@@ -1280,14 +1280,18 @@ def _job_args(uber_job_id, name, alloc, log_dir, mail=True):
 TRANSFER_MEM = '1G'
 
 
-def _transfer_args(src, dst, label, paths, proc_type=None, report_label=None):
+def _transfer_args(src, dst, label, paths, proc_type=None, report_label=None,
+                   report_archived=False, delete_after=()):
     """A pipeline_transfer.py invocation, for a staging or an archive job.
 
     `proc_type`/`report_label` opt this transfer into hercdb failure reporting as
     one job of a larger stage. Omitted here by default: this submitter's
     transfers are not part of any single proc_type, so they report nothing, as
-    before. The spectral submitter passes them because its staging and archive
-    jobs *are* two thirds of its SPEC stage.
+    before.
+
+    `report_archived` (with `proc_type`) makes it the archive gate instead: it
+    reports `completed` once verified and never `failed`. `delete_after` names
+    cluster paths it deletes once verified; see `submit_pipeline.queue_archive`.
     """
     return [
         'pipeline_transfer.py',
@@ -1297,6 +1301,8 @@ def _transfer_args(src, dst, label, paths, proc_type=None, report_label=None):
         '--log-level', 'debug',
         *(['--report-proc-type', proc_type] if proc_type else []),
         *(['--report-label', report_label] if report_label else []),
+        *(['--report-archived'] if report_archived else []),
+        *(a for p in delete_after for a in ('--delete-after', str(p))),
         *(str(p) for p in paths),
     ]
 

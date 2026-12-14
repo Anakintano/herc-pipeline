@@ -23,7 +23,7 @@ from common import (PROCESSED_TYPE_PGS, PROCESSED_TYPE_REG,
 # resolves on. Spelled here rather than imported from submit_uber_pipeline so
 # this module keeps its one light dependency (`common`); the four processed
 # names are the same strings that module defines, and
-# `tests/test_worklist.py::test_our_descriptors_agree_with_seths_submitters`
+# `tests/test_worklist.py::test_our_descriptors_agree_with_the_submitters`
 # fails if the two ever drift. `Registered` is the odd one -- hercdb names the
 # registration output that way, not `RegistrationProcessed`.
 DS_TYPE_PGS_RAW = 'PGSRaw'
@@ -101,7 +101,7 @@ SPEC = PipelineKind(
 
 # Queued by hand through their own submitters, and unattended by
 # `reg_autoqueue.py` / `web_autoqueue.py` -- which read `inputs` to build the
-# config and `worklist.candidates()` reads it to decide what is ready. Their
+# config and `worklist.candidates()` checks hercdb's work-list rows against. Their
 # `inputs` are therefore in `queue_pipeline()`'s own argument order, and carry
 # the same hercdb types the submitters' private `_INPUTS` tables do.
 

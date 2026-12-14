@@ -182,14 +182,22 @@ def main():
         sys.exit('ERROR: could not read squeue; skipping this tick rather than '
                  'risk re-submitting work already in flight.')
 
+    # Only this dispatcher's own runs count against its cap: every pipeline is
+    # named `uber-<id>-<stage>`, so unnarrowed the other dispatchers' runs would
+    # use up this one's slots. See processed_autoqueue for the trade-off.
+    last_queued = ledger.last_queued_job()
+    on_cluster = in_flight
+    in_flight = on_cluster & set(last_queued.values())
+
     room = max(0, args.max_in_flight - len(in_flight))
     limit = min(args.limit, room)
 
     print(f'Work-list: {len(candidates)} | in flight: {len(in_flight)}'
-          f'/{args.max_in_flight} | submitting up to {limit}')
+          f'/{args.max_in_flight} ({len(on_cluster)} pipelines on the cluster) '
+          f'| submitting up to {limit}')
     ordered = order_candidates(candidates, args.order)
     selected, excluded = select(ordered, limit, args.retry_cap, in_flight,
-                                ledger.last_queued_job(), set(args.retry))
+                                last_queued, set(args.retry))
 
     report_excluded(excluded, ledger, tick)
 

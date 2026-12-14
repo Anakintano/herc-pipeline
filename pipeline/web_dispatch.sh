@@ -38,10 +38,10 @@
 # --time and --mem size the *tick*, not the work it queues: a tick reads the
 # work-list, calls sbatch, and exits without waiting for anything. Sized from the
 # recon dispatcher's measured ticks (14-40s, ~100MB) because this one does the
-# same shape of work -- but note it asks hercdb for rather more per tick, since
-# the WEB work-list is built client-side from a lookup per artifact rather than
-# from one query. Watch the first day's ticks and raise --time if they crowd five
-# minutes. Keep --time under the cron interval, so a tick that does hang cannot
+# same shape of work: since hercdb 0.3.12 the WEB work-list is one hercdb query
+# too. (Until then it was built client-side, one lookup per artifact, and that
+# filled the hercdb server's disk on 2026-10-23.) Keep --time under the cron
+# interval, so a tick that does hang cannot
 # eat its successor's slot.
 #
 # The two caps cap different things: `--max-in-flight` is the ceiling on

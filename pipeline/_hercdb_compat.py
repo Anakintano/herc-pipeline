@@ -39,8 +39,11 @@ from packaging.specifiers import SpecifierSet
 # is a TypeError the recording path would swallow as a warning -- so the floor moves
 # rather than the call being made conditional. 0.3.9 takes `output_dataset_uuid` on
 # initialize_process, which _record_pipeline() always sends, so the floor moves
-# again for the same reason. Require >=0.3.9 and stay below the next breaking line.
-SUPPORTED_HERCDB = SpecifierSet(">=0.3.9,<0.4")
+# again for the same reason. 0.3.12 builds the REG and WEB work-lists server-side
+# (#66), which `worklist.candidates()` now asks for: on an older install the direct
+# backend raises ValueError on 'REG', and an older server answers 400. Require
+# >=0.3.12 and stay below the next breaking line.
+SUPPORTED_HERCDB = SpecifierSet(">=0.3.12,<0.4")
 
 
 def check_hercdb_version() -> str:

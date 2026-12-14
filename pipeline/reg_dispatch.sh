@@ -38,10 +38,10 @@
 # --time and --mem size the *tick*, not the work it queues: a tick reads the
 # work-list, calls sbatch, and exits without waiting for anything. Sized from the
 # recon dispatcher's measured ticks (14-40s, ~100MB) because this one does the
-# same shape of work -- but note it asks hercdb for rather more per tick, since
-# the REG work-list is built client-side from a lookup per artifact rather than
-# from one query. Watch the first day's ticks and raise --time if they crowd five
-# minutes. Keep --time under the cron interval, so a tick that does hang cannot
+# same shape of work: since hercdb 0.3.12 the REG work-list is one hercdb query
+# too. (Until then it was built client-side, one lookup per artifact, and that
+# filled the hercdb server's disk on 2026-10-23.) Keep --time under the cron
+# interval, so a tick that does hang cannot
 # eat its successor's slot.
 #
 # The two caps cap different things: `--max-in-flight` is the ceiling on
@@ -52,7 +52,7 @@
 # **These are deliberately small, and steady state needs even less.** REG eats
 # recon's output and cannot get ahead of it: 20 reconstructions in flight over
 # ~4.4 hours complete ~4.5 datasets/hour, while one registration at ~12 minutes
-# (Seth's figure) does 5/hour on its own. So a *single* concurrent registration
+# (an estimate) does 5/hour on its own. So a *single* concurrent registration
 # already outruns everything recon can feed it, and once the backlog is gone this
 # dispatcher idles most of the time.
 #
@@ -70,7 +70,7 @@
 # than dispatching a fixed batch -- pipelines still running are Slurm's problem
 # already and are never re-submitted.
 #
-# Unmeasured here: the ~12 minutes is Seth's figure for the pipeline, not a tick
+# Unmeasured here: the ~12 minutes is an estimate for the pipeline, not a tick
 # this dispatcher has timed. `time reg_autoqueue.py --dry-run` is what sets
 # --time; the first day's ledger is what sets these two.
 #

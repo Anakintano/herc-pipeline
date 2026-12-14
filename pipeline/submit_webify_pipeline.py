@@ -53,6 +53,7 @@ from _hercdb_compat import check_hercdb_version
 # The uber submitter owns the shared machinery. Module-qualified for the
 # package-internal helpers (leading underscore), imported by name for the rest.
 import submit_uber_pipeline as uber
+from submit_pipeline import queue_archive, success_status
 from submit_uber_pipeline import (PGS_PROCESSED, REGISTRATION_PROCESSED,
                                   SPECTRAL_PROCESSED,
                                   build_pipelines, object_name,
@@ -432,30 +433,32 @@ def queue_pipeline(pipeline_name, pgs, spec, reg, group_title, item_title,
     config['prep_out_path'] = str(prep_out_path)
     # Minted here rather than by the job so hercdb has it from submission on.
     prep_uuid = pipeline_meta.new_dataset_uuid()
-    prep_id = queue.stage(
-        'webify', 'Web prep',
-        ['pipeline_webify.py',
-         '--spec-dir', str(data_dir / spec_path),
-         '--reg-dir', str(data_dir / reg_path),
-         '--pgs-dir', str(data_dir / pgs_path),
-         # The submitter owns the published location; the stage's own
-         # --processed-root default is for standalone runs only.
-         '--processed-root', str(data_dir / prep_out_path.parent),
-         '--name', prep_out_path.name,
-         '--dataset-uuid', prep_uuid,
-         '--group-title', group_title,
-         '--item-title', item_title,
-         '--prep-container', str(prep_c),
-         *config['stages']['webify']['flags']],
-        deps=[tx_id], enabled=run_webify, out_name=prep_out_path.name)
+    # Reports `archiving` while an archive job follows it.
+    with success_status('archiving' if run_archive else None):
+        prep_id = queue.stage(
+            'webify', 'Web prep',
+            ['pipeline_webify.py',
+             '--spec-dir', str(data_dir / spec_path),
+             '--reg-dir', str(data_dir / reg_path),
+             '--pgs-dir', str(data_dir / pgs_path),
+             # The submitter owns the published location; the stage's own
+             # --processed-root default is for standalone runs only.
+             '--processed-root', str(data_dir / prep_out_path.parent),
+             '--name', prep_out_path.name,
+             '--dataset-uuid', prep_uuid,
+             '--group-title', group_title,
+             '--item-title', item_title,
+             '--prep-container', str(prep_c),
+             *config['stages']['webify']['flags']],
+            deps=[tx_id], enabled=run_webify, out_name=prep_out_path.name)
 
-    # Data archive job
-    msg = 'Archive web-friendly versions'
-    queue.stage(
-        'archive', msg,
-        uber._transfer_args(profile.cluster_endpoint, profile.archive_endpoint,
-                            f'{msg} ({uber_job_id})', [prep_out_path]),
-        deps=[prep_id], enabled=run_archive and prep_id is not None)
+    # Data archive job: verifies, deletes the published and staged copies from
+    # scratch, then reports WEB completed.
+    queue_archive(queue, layout, 'Archive web-friendly versions', 'WEB',
+                  prep_out_path, prep_id,
+                  enabled=run_archive and prep_id is not None,
+                  delete_inputs=([pgs_path, spec_path, reg_path]
+                                 if run_staging else ()))
 
     if not dry_run:
         id_log.close()

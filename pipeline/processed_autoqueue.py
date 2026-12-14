@@ -35,8 +35,8 @@ from autoqueue import (Ledger, as_tray, finish_tick, in_flight_pipeline_ids,
 def build_parser(description, per_tick, max_in_flight, retry_cap):
     """The flags every processed-input dispatcher takes.
 
-    The same surface as `recon_autoqueue.py` minus the reclaim and
-    `--report-ambiguous` options, which have nothing to act on here: ambiguity is
+    The same surface as `recon_autoqueue.py` minus `--report-ambiguous`,
+    which has nothing to act on here: ambiguity is
     a property of a raw scan spanning several objects, and by the time a
     registration is a candidate its inputs have already been published under one.
     """

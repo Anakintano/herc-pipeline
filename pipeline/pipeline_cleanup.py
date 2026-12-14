@@ -2,31 +2,24 @@
 #SBATCH --job-name=pipeline-cleanup
 #SBATCH --output=logs/pipeline-cleanup_%A_out.txt
 #SBATCH --time=00:20:00
-"""Delete data this pipeline staged onto scratch, once it is safely archived.
+"""Delete data from scratch once its copy is verified on Seagate.
 
-Queued `afterok` on the archive transfer: staged data may only be deleted once
-its copy is provably on Seagate, and a failed archive must leave everything in
-place for diagnosis. A separate job rather than a flag on the transfer, because
-a flag could not express that edge.
-
-Takes a list of paths, not a pipeline -- the reclaimer (`autoqueue.py`, later)
-is its second caller, batching aged-out published outputs into one of these.
+`delete_paths()` is what the archive job (`pipeline_transfer.py --delete-after`)
+calls after a checksum-verified transfer and before it reports `completed`, so
+nothing downstream can stage into a path that is about to be deleted. As a
+script it deletes by hand, e.g. what `archive_sweep.py --backfill` lists.
 
 **Reports nothing to hercdb, and must not.** `report_stage` is last-writer-wins
-on `(pipeline_id, proc_type)`, and by the time this runs `finish` has written
-`PGS=completed`. Reporting a failure here would replace that with `failed`,
-putting the dataset back on the dispatcher's work-list and buying a duplicate
-90-core-hour reconstruction to fix a stranded directory. Nothing here imports
-`hercdb_status`, so that is structural. Failures surface as the job's own
-`--mail-type=FAIL`.
+on `(pipeline_id, proc_type)`. Reporting a failure here would put the dataset
+back on the dispatcher's work-list and buy a duplicate 90-core-hour
+reconstruction to fix a stranded directory. Nothing here imports
+`hercdb_status`, so that is structural. Failures surface as a nonzero exit.
 """
 import argparse
-import json
 import logging
 import os
 import shutil
 import sys
-from datetime import datetime as dt, timezone as tz
 from pathlib import Path
 
 from educelab.hpc.slurm import add_cwd_to_path
@@ -34,12 +27,7 @@ from educelab.hpc.slurm import add_cwd_to_path
 # add cwd to path so the local cluster/common modules import under slurm
 add_cwd_to_path()
 from cluster import load_profile
-from common import Layout, UBER_JOB_ID, setup_logging, step
-
-# Resolved from $EL_CLUSTER, no --cluster flag, as in pipeline_recon.py.
-_LAYOUT = Layout(load_profile())
-
-MARKER_SUFFIX = '.archived'
+from common import Layout, setup_logging, step
 
 # `Dailies/<date>/<dataset>` is three levels, `Processed/<obj>/<type>/<dataset>`
 # four. Two is a floor that admits every real target and refuses `Dailies` or
@@ -89,29 +77,6 @@ def human(size: int) -> str:
         size /= 1024
 
 
-def write_marker(output_path, proc_type, uber_job_id, shared_dir: Path,
-                 logger) -> None:
-    """Record that `output_path` reached the archive, as `<uber id>.archived`.
-
-    This job is the only thing standing where "this dataset is on Seagate"
-    becomes true. The reclaimer will refuse to delete a published output that
-    has no marker, so this is the evidence for the one irreversible operation in
-    the campaign -- hence the atomic replace.
-    """
-    shared_dir.mkdir(parents=True, exist_ok=True)
-    marker = shared_dir / f'{uber_job_id}{MARKER_SUFFIX}'
-    payload = {
-        'uber_job_id': uber_job_id,
-        'proc_type': proc_type,
-        'output_path': str(output_path),
-        'archived_at': dt.now(tz.utc).isoformat(),
-    }
-    tmp = marker.with_suffix(f'{MARKER_SUFFIX}.tmp')
-    tmp.write_text(json.dumps(payload, indent=2) + '\n')
-    os.replace(tmp, marker)
-    logger.info(f'wrote archive marker: {marker}')
-
-
 def remove(target: Path, logger) -> int:
     """Delete `target`; return the bytes it held.
 
@@ -130,20 +95,50 @@ def remove(target: Path, logger) -> int:
     return size
 
 
+def delete_paths(rel_paths, logger, data_dir=None, dry_run=False):
+    """Delete data-root-relative `rel_paths`; return the ones that failed.
+
+    Every path is vetted before any is deleted, so a bad one fails with nothing
+    half-done. Never raises for a path; the caller decides what a failure means.
+    """
+    if data_dir is None:
+        # Resolved from $EL_CLUSTER, as in pipeline_recon.py.
+        data_dir = Layout(load_profile()).data_dir
+    logger.info(f'data root: {data_dir}')
+
+    targets = []
+    for rel in rel_paths:
+        try:
+            targets.append(resolve_target(rel, data_dir))
+        except ValueError as e:
+            logger.error(f'refusing to delete {e}')
+            return list(rel_paths)
+
+    if dry_run:
+        for target in targets:
+            size = human(dir_size(target)) if target.exists() else 'absent'
+            logger.info(f'would remove {target} ({size})')
+        return []
+
+    failed, freed = [], 0
+    for target in targets:
+        try:
+            with step(logger, f'removing {target.name}'):
+                freed += remove(target, logger)
+        except OSError as e:
+            logger.error(f'could not remove {target}: {e}')
+            failed.append(str(target))
+    logger.info(f'freed {human(freed)} across {len(targets)} path(s)')
+    return failed
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description='Delete staged or reclaimed data under the cluster data '
-                    'root. Reports nothing to hercdb by design.')
+        description='Delete data under the cluster data root. Reports nothing '
+                    'to hercdb by design.')
     parser.add_argument('path', nargs='+',
                         help='Data-root-relative path to delete, e.g. '
                              'Dailies/20230222/20230222_092403_PHerc1049Cr11_x')
-    parser.add_argument('--mark-archived', default=None, metavar='OUT_PATH',
-                        help='Data-root-relative path this pipeline published, '
-                             'recorded as <uber job id>.archived before '
-                             'anything is deleted. The reclaimer omits it.')
-    parser.add_argument('--proc-type', default=None,
-                        help='Process type the marker records (e.g. PGS). '
-                             'Required with --mark-archived.')
     parser.add_argument('--dry-run', '-n', action='store_true',
                         help='Report what would be deleted and exit.')
     parser.add_argument('--log-level',
@@ -154,60 +149,9 @@ def main():
     setup_logging(args.log_level)
     logger = logging.getLogger('pipeline-cleanup')
 
-    if args.mark_archived and not args.proc_type:
-        parser.error('--mark-archived requires --proc-type')
-    if args.mark_archived and not UBER_JOB_ID:
-        parser.error('--mark-archived needs $UBER_JOB_ID to name the marker')
-
-    data_dir = _LAYOUT.data_dir
-    logger.info(f'data root: {data_dir}')
-
-    # Vet every path before deleting any, so a bad argument fails with nothing
-    # half-done.
-    targets = []
-    for rel in args.path:
-        try:
-            targets.append(resolve_target(rel, data_dir))
-        except ValueError as e:
-            logger.error(f'refusing to delete {e}')
-            sys.exit(1)
-
-    if args.dry_run:
-        for target in targets:
-            size = human(dir_size(target)) if target.exists() else 'absent'
-            logger.info(f'would remove {target} ({size})')
-        if args.mark_archived:
-            logger.info(f'would mark archived: {args.mark_archived}')
-        return
-
-    # Marker and deletes fail independently: neither half's failure should cost
-    # the other. The marker goes first so a failed delete still leaves it.
-    failed = []
-
-    if args.mark_archived:
-        try:
-            write_marker(args.mark_archived, args.proc_type, UBER_JOB_ID,
-                         _LAYOUT.shared_dir, logger)
-        except OSError as e:
-            logger.error(f'could not write archive marker: {e}')
-            failed.append('marker')
-
-    freed = 0
-    for target in targets:
-        try:
-            with step(logger, f'removing {target.name}'):
-                freed += remove(target, logger)
-        except OSError as e:
-            logger.error(f'could not remove {target}: {e}')
-            failed.append(str(target))
-
-    logger.info(f'freed {human(freed)} across {len(targets)} path(s)')
-
+    failed = delete_paths(args.path, logger, dry_run=args.dry_run)
     if failed:
-        # Nonzero so the job mails -- the only signal until the dispatcher's
-        # --min-free-tb guard exists. It reaches no further; see the docstring.
-        logger.error(f'{len(failed)} cleanup operation(s) failed: '
-                     f'{", ".join(failed)}')
+        logger.error(f'{len(failed)} path(s) not deleted: {", ".join(failed)}')
         sys.exit(1)
 
 

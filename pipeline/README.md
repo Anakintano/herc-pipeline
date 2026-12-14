@@ -119,14 +119,69 @@ once published outputs are retained on scratch: a staging transfer then routinel
 finds its inputs already there. `'checksum'` rather than the cheaper `'exists'`
 is a correctness choice — a transfer that died partway leaves partial files,
 which `'exists'` would skip, handing a truncated input to the next stage.
+Every transfer also sets `verify_checksum`, so a task that succeeds has
+checksummed each file it copied on both ends.
+
+A checksum sync *overwrites* a destination file that differs. Toward the archive
+that is right for a pipeline's own new output, and wrong for anything that was
+staged *from* the archive: a staging transfer killed partway leaves a truncated
+copy on scratch that would replace the good one. So don't push staged data back
+to the archive by hand; `archive_sweep.py --backfill` (below) clears it without
+writing to the archive at all.
+
+## Checking the archive
+
+`check_archived.py` walks `Processed/` on the cluster and archive endpoints and
+lists everything on the cluster that the archive lacks or holds at a different
+size, followed by the `pipeline_transfer.py` command that copies it. It is
+read-only, so run it by hand whenever you like:
+
+```bash
+cd pipeline
+EL_CLUSTER=ecc python3 check_archived.py                   # all of Processed/
+EL_CLUSTER=ecc python3 check_archived.py Processed/PHerc0037
+EL_CLUSTER=ecc python3 check_archived.py --dirs-only       # quick check
+```
+
+`--dirs-only` compares directories alone, down to the
+`<OBJECT>/<TYPE>/<dataset>` level (`--depth 3`), and lists no files. It finds a
+dataset that was never archived in a fraction of the time, but not a partial
+copy; run the full check for that.
+
+Items modified within `--min-age` hours (default 24) are listed separately,
+because a pipeline may still be archiving them. The exit status is 0 when
+everything is copied, 1 when something is missing and 2 when a directory
+couldn't be listed.
+
+## Unattended dispatch
+
+`dispatch_all.sh` is one scrontab tick, every 10 minutes, that runs:
+
+1. `archive_sweep.py`;
+2. `recon_autoqueue.py` and `spectral_autoqueue.py`;
+3. `reg_autoqueue.py`;
+4. `web_autoqueue.py`.
+
+Each dispatcher keeps its own ledger, work-list and in-flight cap, and counts
+only the pipelines in its own ledger against that cap. The install block and
+the per-dispatcher flags are in the script.
+
+- **Pause or resume everything** with a file: `touch <shared>/PAUSED` to pause,
+  `rm` it to resume.
+- **Safe inputs for REG and WEB** need no check of their own: an input is
+  usable only once its Process is `completed`, which the archive gate writes
+  after the copy is verified on Seagate.
+
+`deploy_dispatch.sh` keeps its own entry.
 
 ## hercdb
 
 The submit scripts look up samples/datasets and record the pipelines they submit.
-Requires `educelab-hercdb>=0.3.9,<0.4`; `_hercdb_compat.py` enforces that at
+Requires `educelab-hercdb>=0.3.12,<0.4`; `_hercdb_compat.py` enforces that at
 startup. With the default `client` backend the serving host must also be on
-`v0.3.9` — the local pin governs only `direct`, and **nothing checks the server's
-version**, so a stale serving host fails quietly rather than at startup.
+`v0.3.12` — the local pin governs only `direct`, and **nothing checks the server's
+version**, so a stale serving host fails at first use rather than at startup (the
+REG/WEB dispatchers' work-list request gets a 400).
 
 The floor was 0.3.5 for the registration and webify submitters' sake, in two
 steps. 0.3.4 exposes pipeline outputs as dataset types (`PGSProcessed`,
@@ -196,7 +251,14 @@ run has no side effects. `--dry-run --record-pipeline` exercises the write path
 with placeholder slurm ids — a DB admin removes those with
 `el-hercdb-pipeline-cleanup <uber_job_id>`.
 
-Each stage reports `completed` or `failed` when it finishes.
+Each stage reports `completed` or `failed` when it finishes. A stage with an
+archive job behind it reports `archiving` instead of `completed`, and the
+archive job moves it to `completed` once the copy is verified; see
+[Archive gate](#archive-gate-and-scratch-cleanup). Nothing reads `archiving` as
+complete, so registration and webify never stage an output that isn't on
+Seagate yet. hercdb's work-list does treat it as processed, so the input isn't
+queued again while the archive is retried. The server must accept `archiving`
+(hercdb with the `archiving` status) before submitters from this version run.
 `HERCDB_HOST`/`PORT`/`SCHEME` are forwarded via `sbatch --export=ALL`;
 **`HERCDB_TOKEN` deliberately is not** — `--export=ALL` would expose it via
 `scontrol show job`. Stage jobs read the token from `~/.hercdb_client.env` on
@@ -205,6 +267,17 @@ shared storage instead.
 A job killed hard (OOM, time limit, `scancel`, node failure) can't report and
 stays `submitted` — treat a long-stuck `submitted` as a prompt to investigate.
 The reconstruction is the exception; see [Failure sentinel](#failure-sentinel).
+`reconcile_stale.py` finds them in bulk: it compares every `submitted` Process
+against squeue and sacct (via `<shared>/<uber>.id`), and with `--apply` marks
+those whose jobs are all gone `failed`. It also lists `completed` Processes whose
+archive job did not complete; `--apply --mark-archiving` hands those to the
+archive sweep. It is a dry run by default:
+
+```bash
+cd pipeline
+EL_CLUSTER=ecc python3 reconcile_stale.py
+EL_CLUSTER=ecc python3 reconcile_stale.py --apply --note "pscratch-full shutdown"
+```
 
 A staged pipeline reports one status for the whole chain: every job but the last
 passes `final=False` and reports failure only. Per-stage detail lives in
@@ -769,21 +842,54 @@ the sentinel the process would sit at `submitted` forever. On success the
 dependency becomes unsatisfiable and Slurm deletes the job silently
 (`INVALID_DEPEND` is deliberately not requested).
 
-### Staged data cleanup
+### Archive gate and scratch cleanup
 
-`pipeline_cleanup.py` deletes the raw dataset a pipeline staged onto scratch,
-queued `afterok` on the archive transfer so nothing is removed until its copy is
-on Seagate. Disable it with `--keep-staged`. Before deleting it writes
-`<uber job id>.archived` into the shared dir, recording the published path and
-proc_type — the evidence a later reclaim pass will require before removing a
-published dataset.
+Every submitter's archive job (`submit_pipeline.queue_archive`) is the gate
+between a stage's output existing and it counting as done:
 
-It reports nothing to hercdb and the sentinel does not watch it.
+1. The producing job reports `archiving` (the submitter sets
+   `$HERCDB_SUCCESS_STATUS` on it).
+2. The archive job transfers the output with checksum verification.
+3. It deletes the published output and the inputs it staged from scratch
+   (`--delete-after`, via `pipeline_cleanup.delete_paths`).
+4. Only then does it report `completed`.
 
-Paths are data-root-relative and refused if they resolve outside
-`Layout(profile).data_dir` or name a directory less than two levels below it, so
-neither `..` nor a parent directory can be passed. Nothing here deletes on the
-archive endpoint.
+Deleting before reporting means nothing gated on `completed` can stage into a
+path that is about to be deleted. A failed delete is logged and the job exits 2,
+but the report is still `completed`: the copy on Seagate is what matters.
+
+A failed transfer leaves the Process `archiving` and everything on scratch. It
+never reports `failed`, which would put the input back on the work-list and
+redo the stage. The failure sentinel does not watch the archive job.
+
+A transfer fault Globus is retrying is tolerated for 30 minutes before the job
+cancels the task. A retry whose source is already gone and whose destination
+exists counts as done: an earlier attempt verified and deleted it but could not
+report.
+
+`archive_sweep.py` runs first in every [dispatch tick](#unattended-dispatch). It
+re-queues the archive job of each `archiving` pipeline with nothing left in
+squeue, from the command saved in `<shared>/<uber>.archive.json`. If there is no
+saved command it rebuilds one from hercdb's output path, deleting only the
+output. It re-queues at most `--max-retries` (3) times, `--retry-spacing` (1) hours
+apart. Then it lists the pipeline in `<shared>/archive-sweep.needs-attention` and
+exits 1 once. Fix the cause and pass `--retry <uber>`.
+
+`archive_sweep.py --backfill` clears data from before the gate. It compares each
+dataset directory under `Processed/`, `Dailies/` and `Dailies/Spectral/` with the
+archive (the `check_archived.py` walk) and queues a `pipeline_cleanup.py` job for
+those whose every file is on the archive at the same size. A dataset with
+anything missing or different is listed and kept. It writes nothing to the
+archive. Run it with the dispatchers paused, dry run first:
+
+```bash
+EL_CLUSTER=ecc python3 archive_sweep.py --backfill -n
+```
+
+`pipeline_cleanup.py` reports nothing to hercdb. Paths are data-root-relative
+and refused if they resolve outside `Layout(profile).data_dir` or name a
+directory less than two levels below it, so neither `..` nor a parent directory
+can be passed. Nothing here deletes on the archive endpoint.
 
 ### Resuming a failed stage
 

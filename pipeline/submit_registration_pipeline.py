@@ -60,6 +60,7 @@ from _hercdb_compat import check_hercdb_version
 # The uber submitter owns the shared machinery. Module-qualified for the
 # package-internal helpers (leading underscore), imported by name for the rest.
 import submit_uber_pipeline as uber
+from submit_pipeline import queue_archive, success_status
 from submit_uber_pipeline import (PGS_PROCESSED, SPECTRAL_PROCESSED,
                                   build_pipelines, object_name,
                                   print_pipelines, prompt_add_item,
@@ -511,29 +512,30 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
     config['reg_out_path'] = str(reg_out_path)
     # Minted here rather than by the job so hercdb has it from submission on.
     reg_uuid = pipeline_meta.new_dataset_uuid()
-    reg_id = queue.stage(
-        'reg', '2D->3D registration',
-        ['pipeline_registration.py',
-         '--pgs-dir', str(data_dir / pgs_path),
-         '--spec-dir', str(data_dir / spec_path),
-         # The submitter owns the published location; the stage's own
-         # --processed-root default is for standalone runs only.
-         '--processed-root', str(data_dir / reg_out_path.parent),
-         '--name', reg_out_path.name,
-         '--dataset-uuid', reg_uuid,
-         '--output-stem', pipeline_name,
-         '--pgs-container', str(pgs_recon_c),
-         '--rt-container', str(rt_c),
-         *config['stages']['reg']['flags']],
-        deps=[tx_id], enabled=run_reg, out_name=reg_out_path.name)
+    # Reports `archiving` while an archive job follows it.
+    with success_status('archiving' if run_archive else None):
+        reg_id = queue.stage(
+            'reg', '2D->3D registration',
+            ['pipeline_registration.py',
+             '--pgs-dir', str(data_dir / pgs_path),
+             '--spec-dir', str(data_dir / spec_path),
+             # The submitter owns the published location; the stage's own
+             # --processed-root default is for standalone runs only.
+             '--processed-root', str(data_dir / reg_out_path.parent),
+             '--name', reg_out_path.name,
+             '--dataset-uuid', reg_uuid,
+             '--output-stem', pipeline_name,
+             '--pgs-container', str(pgs_recon_c),
+             '--rt-container', str(rt_c),
+             *config['stages']['reg']['flags']],
+            deps=[tx_id], enabled=run_reg, out_name=reg_out_path.name)
 
-    # Data archive job
-    msg = 'Archive registration results'
-    queue.stage(
-        'archive', msg,
-        uber._transfer_args(profile.cluster_endpoint, profile.archive_endpoint,
-                            f'{msg} ({uber_job_id})', [reg_out_path]),
-        deps=[reg_id], enabled=run_archive and reg_id is not None)
+    # Data archive job: verifies, deletes the published and staged copies from
+    # scratch, then reports REG completed.
+    queue_archive(queue, layout, 'Archive registration results', 'REG',
+                  reg_out_path, reg_id,
+                  enabled=run_archive and reg_id is not None,
+                  delete_inputs=[pgs_path, spec_path] if run_staging else ())
 
     if not dry_run:
         id_log.close()

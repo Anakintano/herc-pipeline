@@ -22,6 +22,12 @@ exits with a message (``sys.exit("...")`` rather than ``sys.exit(1)``) has that
 message recorded verbatim, so a rejected input dataset explains itself in the
 database without anyone opening a log.
 
+A stage whose output is archived by a later job reports ``archiving`` rather than
+``completed``: the submitter sets ``$HERCDB_SUCCESS_STATUS`` on that job, and
+the archive job's ``report_archive()`` writes ``completed`` once the transfer is
+verified. Nothing reads ``archiving`` as complete, so a consumer of the output
+waits for the archive.
+
 Deliberately **best-effort**: it never raises, and is a silent no-op when
 reporting isn't configured. ``HERCDB_TOKEN`` is read from
 ``~/.hercdb_client.env`` rather than forwarded through ``sbatch --export=ALL``,
@@ -35,6 +41,11 @@ from datetime import datetime as dt, timezone as tz
 
 logger = logging.getLogger(__name__)
 
+
+# What a final job reports on success, when set: `archiving` while an archive
+# job is queued behind it. Set per job by the submitter (submit_pipeline).
+SUCCESS_STATUS_ENV = 'HERCDB_SUCCESS_STATUS'
+_SUCCESS_STATUSES = ('completed', 'archiving')
 
 # A note is a breadcrumb, not a log: it says *where* a multi-job stage died so an
 # operator knows which log to open. Capped so a stage that fails with a huge
@@ -160,6 +171,8 @@ def report_stage(proc_type, final=True, label=None):
             logger.info('not the final job for %s; not reporting completion',
                         proc_type)
             return
+        if status == 'completed':
+            status = success_status()
         notes = _failure_note(label, exc) if status == 'failed' else None
         _report(proc_type, status, notes=notes)
 
@@ -179,6 +192,40 @@ def report_stage(proc_type, final=True, label=None):
         done('completed')
 
 
+def success_status():
+    """What a final job reports on success: `$HERCDB_SUCCESS_STATUS` or completed."""
+    status = os.environ.get(SUCCESS_STATUS_ENV) or 'completed'
+    if status not in _SUCCESS_STATUSES:
+        logger.warning('ignoring %s=%s; reporting completed',
+                       SUCCESS_STATUS_ENV, status)
+        return 'completed'
+    return status
+
+
+@contextmanager
+def report_archive(proc_type):
+    """Wrap an archive transfer: `completed` on success, else stay `archiving`.
+
+    Never reports `failed`. The output exists on the cluster, so a failed
+    archive is retried (archive_sweep.py); `failed` would put the input back on
+    the work-list and redo the stage. The failure is recorded in the note only.
+    """
+    try:
+        yield
+    except SystemExit as e:
+        if e.code in (0, None):
+            _report(proc_type, 'completed')
+        else:
+            _report(proc_type, 'archiving',
+                    notes=_failure_note('archive attempt', e))
+        raise
+    except BaseException as e:
+        _report(proc_type, 'archiving', notes=_failure_note('archive attempt', e))
+        raise
+    else:
+        _report(proc_type, 'completed')
+
+
 _CLI_DESCRIPTION = (
     'Report one status for one proc_type of the pipeline named by '
     '$UBER_JOB_ID. Exits nonzero after reporting a failure, so that a sentinel '
@@ -193,8 +240,8 @@ def main():
 
     parser = argparse.ArgumentParser(description=_CLI_DESCRIPTION)
     parser.add_argument('proc_type', help='hercdb Process type, e.g. PGS')
-    parser.add_argument('status', choices=['submitted', 'running', 'completed',
-                                          'failed'])
+    parser.add_argument('status', choices=['submitted', 'running', 'archiving',
+                                          'completed', 'failed'])
     parser.add_argument('--notes', default=None,
                         help='Free text recording where the stage failed.')
     parser.add_argument('--if-unreported', action='store_true',

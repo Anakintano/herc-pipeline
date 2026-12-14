@@ -45,18 +45,10 @@ cores, ~136 GB and ~0.49 of a GPU, so ECC's five nodes (320 cores, 2,518 GiB, 20
 H100s) support ~19 by CPU, ~18 by memory and ~41 by GPU. `refine` is most of
 that footprint: 224G held for 44% of the pipeline's life.
 
-**Published datasets are reclaimed; staged inputs are already someone else's
-job.** The cleanup job deletes the staged raw as each pipeline archives. The
-reclaim pass here deletes the *published* dataset `--keep-output-days` after its
-archive was confirmed, on the evidence of the marker that job wrote and a
-re-check that hercdb still calls the Process completed. Without it a campaign
-accumulates ~33 GB per dataset and fills a 50 TB quota in under a fortnight at
-eight in flight.
-
-Age is the only rule. A free-space floor was built and removed: under a project
-quota `shutil.disk_usage` reports the *filesystem*, which on ECC reads ~985 TB
-against a 50 TB allocation, and no stable way to read the quota is available on
-the cluster -- so the floor would have read as protection while never firing.
+**Scratch is freed by each pipeline's archive job**, which deletes the
+published and staged copies once the transfer is checksum-verified (see
+`submit_pipeline.queue_archive`). Without that a campaign accumulates ~33 GB per
+dataset and fills the 50 TB quota in under a fortnight at eight in flight.
 """
 import argparse
 import sys
@@ -76,7 +68,7 @@ from submit_uber_pipeline import run_batch
 import submit_recon_pipeline as recon
 import pipelines
 from autoqueue import (Ledger, finish_tick, in_flight_pipeline_ids,
-                       order_candidates, reclaim, report_ambiguous,
+                       order_candidates, report_ambiguous,
                        report_excluded, select, submit_one)
 
 # Starting points, all overridable; see the module docstring for the arithmetic.
@@ -85,10 +77,6 @@ DEFAULT_MAX_IN_FLIGHT = 8
 
 # Not a tuning knob. See the module docstring.
 DEFAULT_RETRY_CAP = 1
-
-# Days a published dataset stays on scratch after its archive is confirmed. The
-# copy that matters is on Seagate within minutes; this window is just-in-case.
-DEFAULT_KEEP_OUTPUT_DAYS = 3
 
 LEDGER_NAME = 'recon-autoqueue.jsonl'
 HEARTBEAT_NAME = 'recon-autoqueue.heartbeat'
@@ -113,13 +101,6 @@ def main():
     parser.add_argument('--retry', action='append', default=[], metavar='PATH',
                         help='Ignore the retry cap for this dataset path. '
                              'Repeatable.')
-    parser.add_argument('--keep-output-days', type=float,
-                        default=DEFAULT_KEEP_OUTPUT_DAYS,
-                        help=f'Delete a published dataset this long after its '
-                             f'archive is confirmed (default: '
-                             f'{DEFAULT_KEEP_OUTPUT_DAYS}).')
-    parser.add_argument('--no-reclaim', action='store_true',
-                        help='Skip the reclaim pass; submit only.')
     parser.add_argument('--order', choices=['pherc', 'date'], default='pherc',
                         help='Work through the backlog by P.Herc. number '
                              '(default) or oldest acquisition first.')
@@ -185,22 +166,22 @@ def main():
         sys.exit('ERROR: could not read squeue; skipping this tick rather than '
                  'risk re-submitting work already in flight.')
 
-    # Reclaim before deciding what to submit, so a tick that frees space can use
-    # it. Never inline: it queues one cleanup job and moves on.
-    cpu_job_args = ['-A', profile.cpu_account, '-p', profile.cpu_partition]
-    if not args.no_reclaim:
-        reclaim(pipelines.PGS, backend, layout, ledger, tick,
-                keep_days=args.keep_output_days, cpu_job_args=cpu_job_args,
-                dry_run=args.dry_run)
+    # Only this dispatcher's own runs count against its cap: every pipeline is
+    # named `uber-<id>-<stage>`, so unnarrowed the other dispatchers' runs would
+    # use up this one's slots. See processed_autoqueue for the trade-off.
+    last_queued = ledger.last_queued_job()
+    on_cluster = in_flight
+    in_flight = on_cluster & set(last_queued.values())
 
     room = max(0, args.max_in_flight - len(in_flight))
     limit = min(args.limit, room)
 
     print(f'Work-list: {len(candidates)} | in flight: {len(in_flight)}'
-          f'/{args.max_in_flight} | submitting up to {limit}')
+          f'/{args.max_in_flight} ({len(on_cluster)} pipelines on the cluster) '
+          f'| submitting up to {limit}')
     ordered = order_candidates(candidates, args.order)
     selected, excluded = select(ordered, limit, args.retry_cap, in_flight,
-                                ledger.last_queued_job(), set(args.retry))
+                                last_queued, set(args.retry))
 
     report_excluded(excluded, ledger, tick)
 

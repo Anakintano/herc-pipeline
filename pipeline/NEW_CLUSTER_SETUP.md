@@ -17,7 +17,7 @@ python3 -m pip install -r requirements_pipeline.txt   # in project root
 All three EduceLab dependencies come from PyPI, so the requirements file is all
 you need. Two constraints matter:
 
-- **`educelab-hercdb`** must be `>=0.3.3,<0.4`, with `_hercdb_compat.py`
+- **`educelab-hercdb`** must be `>=0.3.12,<0.4`, with `_hercdb_compat.py`
   independently requiring the same range at runtime. If you see that error the
   venv is stale — reinstall from `requirements_pipeline.txt`.
 - **`educelab-hpc`** must be `>=0.2.2`, which reads `$LMOD_CMD` to find `lmod`

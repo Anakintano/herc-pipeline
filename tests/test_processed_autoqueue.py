@@ -2,7 +2,7 @@
 
 The pipeline-agnostic half -- ordering, the throttle, the ledger -- is covered by
 `test_spectral_autoqueue.py` against the same `autoqueue` code, and what makes an
-artifact a candidate by `test_worklist.py`. So this module pins the one thing
+artifact a candidate by hercdb (its REG/WEB work-list). So this module pins the one thing
 these two do that the recon and spectral dispatchers do not: build a config with
 several inputs, without touching `autoqueue.submit_one()`.
 
@@ -96,7 +96,7 @@ def test_every_config_key_is_a_parameter_of_the_real_queue_pipeline(kind,
                                                                     submitter,
                                                                     tmp_path):
     """The check that matters most here: these dispatchers hand their config
-    straight to Seth's `queue_pipeline` as keyword arguments, so a key it does
+    straight to the submitters' `queue_pipeline` as keyword arguments, so a key it does
     not take is a TypeError at submit time on the cluster rather than in a test.
     """
     paths = REG_PATHS if kind is pipelines.REG else WEB_PATHS
@@ -197,8 +197,12 @@ def test_the_per_tick_cap_does_not_exceed_the_in_flight_cap(module):
 
 @pytest.fixture
 def tick(monkeypatch):
-    """Run a dispatcher's `main()` against a fake hercdb and an empty queue."""
-    from test_worklist import FakeBackend, ds
+    """Run a dispatcher's `main()` against a fake hercdb and an empty queue.
+
+    `rows` is hercdb's work-list, as `get_unprocessed_datasets()` returns it:
+    which artifacts are ready is decided server-side now, and tested there.
+    """
+    from test_worklist import FakeBackend, row
 
     class FakeLedger:
         """A ledger whose history the test states, rather than one on disk.
@@ -220,7 +224,7 @@ def tick(monkeypatch):
         def last_queued_job(self):
             return dict(self.last_queued)
 
-    def run(module, kind, submitter, datasets, argv=(), on_cluster=frozenset(),
+    def run(module, kind, submitter, rows, argv=(), on_cluster=frozenset(),
             last_queued=None):
         queued = []
 
@@ -228,7 +232,7 @@ def tick(monkeypatch):
             queued.append(kwargs)
             return kwargs['uber_job_id'], {}
 
-        backend = FakeBackend(datasets=datasets)
+        backend = FakeBackend(rows)
         monkeypatch.setattr(paq, 'make_backend', lambda _args: backend)
         monkeypatch.setattr(paq, 'in_flight_pipeline_ids',
                             lambda: set(on_cluster))
@@ -246,15 +250,19 @@ def tick(monkeypatch):
                        '--backend', 'direct', *argv])
         return queued
 
-    run.ds = ds
+    run.row = row
     return run
 
 
+def reg_row(uuid='a1'):
+    """A REG work-list row with both inputs, as hercdb returns one."""
+    from test_worklist import row
+    return row(uuid, pgs=f'Processed/PHerc0037/PGS/{uuid}_recon_1',
+               spec=f'Processed/PHerc0037/Spectral/{uuid}_spec_1')
+
+
 def test_a_dry_run_tick_queues_a_ready_artifact(tick):
-    from test_worklist import PGS_T, SPEC_T
-    queued = tick(raq, pipelines.REG, reg_submitter, {
-        ('a1', PGS_T): [tick.ds('Processed/PHerc0037/PGS/a_recon_1')],
-        ('a1', SPEC_T): [tick.ds('Processed/PHerc0037/Spectral/a_spec_1')]})
+    queued = tick(raq, pipelines.REG, reg_submitter, [reg_row('a')])
     assert len(queued) == 1
     assert queued[0]['pgs'] == {'path': 'Processed/PHerc0037/PGS/a_recon_1'}
     assert queued[0]['spec'] == {'path': 'Processed/PHerc0037/Spectral/a_spec_1'}
@@ -264,18 +272,14 @@ def test_a_dry_run_tick_queues_a_ready_artifact(tick):
 
 
 def test_a_tick_with_nothing_ready_queues_nothing(tick):
-    from test_worklist import PGS_T
-    queued = tick(raq, pipelines.REG, reg_submitter, {
-        ('a1', PGS_T): [tick.ds('Processed/PHerc0037/PGS/a_recon_1')]})
-    assert queued == []
+    assert tick(raq, pipelines.REG, reg_submitter, []) == []
 
 
 def test_a_webify_tick_queues_all_three_inputs(tick):
-    from test_worklist import PGS_T, REG_T, SPEC_T
-    queued = tick(waq, pipelines.WEB, web_submitter, {
-        ('a1', PGS_T): [tick.ds('Processed/PHerc0037/PGS/a_recon_1')],
-        ('a1', SPEC_T): [tick.ds('Processed/PHerc0037/Spectral/a_spec_1')],
-        ('a1', REG_T): [tick.ds('Processed/PHerc0037/Registration/a_reg_1')]})
+    queued = tick(waq, pipelines.WEB, web_submitter, [tick.row(
+        'a1', pgs='Processed/PHerc0037/PGS/a_recon_1',
+        spec='Processed/PHerc0037/Spectral/a_spec_1',
+        reg='Processed/PHerc0037/Registration/a_reg_1')])
     assert len(queued) == 1
     assert {'pgs', 'spec', 'reg'} <= set(queued[0])
 
@@ -286,12 +290,9 @@ def test_another_pipelines_runs_do_not_consume_this_dispatchers_cap(tick):
     from a registration. Counting them all left REG reading `20/8` against a
     recon campaign and submitting nothing, every tick, forever.
     """
-    from test_worklist import PGS_T, SPEC_T
     recon = {f'uber-recon{i}' for i in range(20)}
-    queued = tick(raq, pipelines.REG, reg_submitter, {
-        ('a1', PGS_T): [tick.ds('Processed/PHerc0037/PGS/a_recon_1')],
-        ('a1', SPEC_T): [tick.ds('Processed/PHerc0037/Spectral/a_spec_1')]},
-        on_cluster=recon)
+    queued = tick(raq, pipelines.REG, reg_submitter, [reg_row()],
+                  on_cluster=recon)
     assert len(queued) == 1
 
 
@@ -299,13 +300,10 @@ def test_this_dispatchers_own_runs_do_count_against_its_cap(tick):
     """The other half: narrowing by the ledger must not narrow to nothing, or
     the cap would stop bounding anything and every tick would submit its limit.
     """
-    from test_worklist import PGS_T, SPEC_T
     mine = {f'uber-reg{i}' for i in range(8)}
-    queued = tick(raq, pipelines.REG, reg_submitter, {
-        ('a1', PGS_T): [tick.ds('Processed/PHerc0037/PGS/a_recon_1')],
-        ('a1', SPEC_T): [tick.ds('Processed/PHerc0037/Spectral/a_spec_1')]},
-        on_cluster=mine,
-        last_queued={f'path/{i}': f'uber-reg{i}' for i in range(8)})
+    queued = tick(raq, pipelines.REG, reg_submitter, [reg_row()],
+                  on_cluster=mine,
+                  last_queued={f'path/{i}': f'uber-reg{i}' for i in range(8)})
     assert queued == []
 
 
@@ -313,25 +311,15 @@ def test_a_finished_run_in_the_ledger_frees_its_slot(tick):
     """Only ids still in squeue count -- the ledger is the filter, not the
     source. Otherwise the cap would fill permanently as the ledger grew.
     """
-    from test_worklist import PGS_T, SPEC_T
-    queued = tick(raq, pipelines.REG, reg_submitter, {
-        ('a1', PGS_T): [tick.ds('Processed/PHerc0037/PGS/a_recon_1')],
-        ('a1', SPEC_T): [tick.ds('Processed/PHerc0037/Spectral/a_spec_1')]},
-        on_cluster=frozenset(),
-        last_queued={f'path/{i}': f'uber-reg{i}' for i in range(8)})
+    queued = tick(raq, pipelines.REG, reg_submitter, [reg_row()],
+                  on_cluster=frozenset(),
+                  last_queued={f'path/{i}': f'uber-reg{i}' for i in range(8)})
     assert len(queued) == 1
 
 
 def test_the_per_tick_limit_bounds_what_one_tick_queues(tick):
-    from test_worklist import PGS_T, SPEC_T
-    datasets = {}
-    for i in range(5):
-        datasets[(f'a{i}', PGS_T)] = [
-            tick.ds(f'Processed/PHerc0037/PGS/a{i}_recon_1')]
-        datasets[(f'a{i}', SPEC_T)] = [
-            tick.ds(f'Processed/PHerc0037/Spectral/a{i}_spec_1')]
-    queued = tick(raq, pipelines.REG, reg_submitter, datasets,
-                  argv=['--limit', '2'])
+    queued = tick(raq, pipelines.REG, reg_submitter,
+                  [reg_row(f'a{i}') for i in range(5)], argv=['--limit', '2'])
     assert len(queued) == 2
 
 

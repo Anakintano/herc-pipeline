@@ -24,6 +24,10 @@ from common import setup_logging
 LOGIN_ATTEMPTS = 3
 LOGIN_RETRY_WAIT = 30
 
+# How long a task may sit in one fault before we cancel it. Globus retries
+# transient faults itself, so a fault is not by itself a failure.
+ERROR_GRACE_SECONDS = 30 * 60
+
 
 def _login_with_retry(uuids, logger):
     """`login()`, retried past a transient endpoint probe failure.
@@ -44,6 +48,36 @@ def _login_with_retry(uuids, logger):
             logger.warning(f'endpoint probe failed ({e.code}), retrying in '
                            f'{LOGIN_RETRY_WAIT}s [{attempt}/{LOGIN_ATTEMPTS}]')
             time.sleep(LOGIN_RETRY_WAIT)
+
+
+def _with_retry(fn, *args, logger, **kwargs):
+    """`fn(*args, **kwargs)`, retried like `_login_with_retry` on a 5xx or a
+    network error."""
+    for attempt in range(1, LOGIN_ATTEMPTS + 1):
+        try:
+            return fn(*args, **kwargs)
+        except (globus_sdk.TransferAPIError, globus_sdk.NetworkError) as e:
+            status = getattr(e, 'http_status', None)
+            if attempt == LOGIN_ATTEMPTS or (status is not None and status < 500):
+                raise
+            logger.warning(f'Globus call failed ({e}), retrying in '
+                           f'{LOGIN_RETRY_WAIT}s [{attempt}/{LOGIN_ATTEMPTS}]')
+            time.sleep(LOGIN_RETRY_WAIT)
+
+
+def _is_not_found(e: globus_sdk.TransferAPIError) -> bool:
+    return e.http_status == 404 or 'NotFound' in (e.code or '')
+
+
+def _exists(tc, endpoint_uuid, path, logger) -> bool:
+    """Whether `path` exists on `endpoint_uuid`."""
+    try:
+        _with_retry(tc.operation_stat, endpoint_uuid, path, logger=logger)
+        return True
+    except globus_sdk.TransferAPIError as e:
+        if _is_not_found(e):
+            return False
+        raise
 
 
 def _is_exists_error(e: globus_sdk.TransferAPIError) -> bool:
@@ -120,24 +154,54 @@ def main():
     parser.add_argument('--report-label', default=None,
                         help='Which job of that stage this is (e.g. staging, '
                              'archive), recorded in the Process notes.')
+    parser.add_argument('--report-archived', action='store_true',
+                        help='This is the archive of the stage named by '
+                             '--report-proc-type: mark it completed once the '
+                             'transfer is verified, and leave it archiving '
+                             '(never failed) if it is not.')
+    parser.add_argument('--delete-after', action='append', default=[],
+                        metavar='PATH',
+                        help='Data-root-relative path on the cluster to delete '
+                             'once the transfer is verified, before reporting. '
+                             'Repeatable. A failed delete exits 2 but does not '
+                             'change what is reported.')
     parser.add_argument('--log-level',
                         choices=['DEBUG', 'INFO', 'WARNING', 'ERROR',
                                  'CRITICAL'], type=str.upper, default='INFO')
     args = parser.parse_args()
+    if args.report_archived and not args.report_proc_type:
+        parser.error('--report-archived requires --report-proc-type')
 
     # set up logging
     setup_logging(args.log_level, exclude=['globus_sdk'])
     logger = logging.getLogger('pipeline-transfer')
 
+    not_deleted = []
+
+    def transfer_then_delete():
+        _transfer(args, logger)
+        if args.delete_after:
+            from pipeline_cleanup import delete_paths
+            not_deleted.extend(delete_paths(args.delete_after, logger))
+
     if args.report_proc_type is None:
-        _transfer(args, logger)
-        return
-    # final=False: a transfer is never the job that completes a proc_type, so it
-    # reports failure only. See hercdb_status's module docstring.
-    from hercdb_status import report_stage
-    with report_stage(args.report_proc_type, final=False,
-                      label=args.report_label):
-        _transfer(args, logger)
+        transfer_then_delete()
+    elif args.report_archived:
+        from hercdb_status import report_archive
+        with report_archive(args.report_proc_type):
+            transfer_then_delete()
+    else:
+        # final=False: a transfer is never the job that completes a proc_type,
+        # so it reports failure only. See hercdb_status's module docstring.
+        from hercdb_status import report_stage
+        with report_stage(args.report_proc_type, final=False,
+                          label=args.report_label):
+            transfer_then_delete()
+
+    if not_deleted:
+        logger.error(f'archived, but {len(not_deleted)} path(s) were not '
+                     f'deleted: {", ".join(not_deleted)}')
+        sys.exit(2)
 
 
 def _transfer(args, logger):
@@ -165,20 +229,36 @@ def _transfer(args, logger):
     logger.info(f'building transfer task: {label}')
     # sync_level='checksum': skips bytes already on scratch, and still repairs
     # a file a died-partway transfer left truncated, which 'mtime' would skip.
+    # verify_checksum: each file is checksummed on both ends after it lands, so
+    # a SUCCEEDED task means a verified copy.
     tx = globus_sdk.TransferData(source_endpoint=src['uuid'],
                                  destination_endpoint=dst['uuid'],
                                  label=label, notify_on_succeeded=False,
-                                 sync_level='checksum')
+                                 sync_level='checksum', verify_checksum=True)
 
     dst_dirs = []
+    items = 0
     for d in args.path:
         src_path = str(src_root / d)
         dst_path = str(dst_root / d)
 
         # Check path type: 'file', 'dir', 'invalid_symlink'
         # Unix only: 'chr', 'blk', 'pipe', 'other'
-        pathtype = tc.operation_stat(src['uuid'], src_path).get('type')
+        try:
+            pathtype = _with_retry(tc.operation_stat, src['uuid'], src_path,
+                                   logger=logger).get('type')
+        except globus_sdk.TransferAPIError as e:
+            # An earlier archive attempt verified and deleted this source but
+            # could not report. The archive copy is the evidence.
+            if (args.report_archived and _is_not_found(e)
+                    and _exists(tc, dst['uuid'], dst_path, logger)):
+                logger.info(f'{src_path} is gone from the source and present '
+                            f'at {dst_path}; already archived')
+                continue
+            logger.error(f'cannot read {src_path}: {e.message}')
+            sys.exit(1)
         recursive = pathtype == 'dir'
+        items += 1
 
         logger.debug(f'{src_path} -> {dst_path} (recursive: {recursive})')
         tx.add_item(src_path, dst_path, recursive=recursive)
@@ -203,38 +283,82 @@ def _transfer(args, logger):
                          f'{dst_root / rel_dir}: {e.message}')
             sys.exit(1)
 
+    if not items:
+        logger.info('nothing left to transfer.')
+        return
+
     logger.info('starting transfer...')
     try:
-        task = tc.submit_transfer(tx)
+        task = _with_retry(tc.submit_transfer, tx, logger=logger)
     except globus_sdk.TransferAPIError as e:
         logger.error(f'failed to submit transfer task: {e.message}')
         sys.exit(1)
     task_id = task['task_id']
 
-    # Wait for completion, checking for an error event every time task_wait
-    # returns. Transfers here typically run minutes, not hours, so poll on the
-    # SDK's default 10-second cadence to fail fast on an early error.
-    while not tc.task_wait(task_id):
-        task_events = \
-            tc.task_event_list(task_id, query_params={'filter': 'is_error:1'})['DATA']
-        if len(task_events):
-            logger.debug(task_events)
-            e = task_events[0]
-            err_desc = e['description']
-            err_path = '.'
-            details = json.loads(e['details'])['context'][0]
-            if 'path' in details.keys():
-                err_path = f": '{details['path']}'"
-            logger.error(f'transfer failed. {err_desc}{err_path}')
+    # Wait for completion. Globus retries a transient fault itself, and its
+    # `nice_status` names the fault only while it persists, so a fault is
+    # tolerated until it has lasted ERROR_GRACE_SECONDS.
+    first_error = None
+    while not _wait(tc, task_id, logger):
+        nice = _nice_status(tc, task_id, logger)
+        if nice in (None, 'OK', 'Queued'):
+            first_error = None
+            continue
+        if first_error is None:
+            first_error = time.monotonic()
+            logger.warning(f'transfer fault, Globus is retrying: {nice}')
+        if time.monotonic() - first_error > ERROR_GRACE_SECONDS:
+            events = _error_events(tc, task_id, logger)
+            logger.error('transfer failed. '
+                         + (_describe(events[0]) if events else nice))
             tc.cancel_task(task_id)
             sys.exit(1)
 
-    task_info = tc.get_task(task_id)
+    task_info = _with_retry(tc.get_task, task_id, logger=logger)
     if task_info['status'] == 'FAILED':
         err_desc = task_info['fatal_error']['description']
         logger.error(f'transfer task failed: {err_desc}')
         sys.exit(1)
     logger.info('done.')
+
+
+def _wait(tc, task_id, logger) -> bool:
+    """`task_wait` on the SDK's 10-second poll; a failed poll reads as "not yet"."""
+    try:
+        return tc.task_wait(task_id)
+    except (globus_sdk.TransferAPIError, globus_sdk.NetworkError) as e:
+        logger.warning(f'could not poll task {task_id}: {e}')
+        time.sleep(LOGIN_RETRY_WAIT)
+        return False
+
+
+def _nice_status(tc, task_id, logger):
+    """The task's `nice_status` (`OK`, or the fault it is retrying), or None."""
+    try:
+        return tc.get_task(task_id).get('nice_status')
+    except (globus_sdk.TransferAPIError, globus_sdk.NetworkError) as e:
+        logger.warning(f'could not read task {task_id}: {e}')
+        return None
+
+
+def _error_events(tc, task_id, logger) -> list:
+    """The task's error events, newest first; none if they cannot be read."""
+    try:
+        return tc.task_event_list(
+            task_id, query_params={'filter': 'is_error:1'})['DATA']
+    except (globus_sdk.TransferAPIError, globus_sdk.NetworkError) as e:
+        logger.warning(f'could not read events of task {task_id}: {e}')
+        return []
+
+
+def _describe(event) -> str:
+    """One line from a Globus error event: its description and, if given, path."""
+    desc = event.get('description', 'unknown error')
+    try:
+        details = json.loads(event['details'])['context'][0]
+    except (KeyError, IndexError, TypeError, ValueError):
+        return desc
+    return f"{desc}: '{details['path']}'" if 'path' in details else desc
 
 
 if __name__ == "__main__":

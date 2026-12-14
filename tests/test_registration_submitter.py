@@ -720,3 +720,16 @@ def test_the_headless_preflight_reports_a_missing_camera_once(
     assert 'NEW_CLUSTER_SETUP.md' in problem
     assert registration._camera_file_problem(
         deploy_camera(make_layout(tmp_path)).profile) is None
+
+
+# --------------------------------------------------------------------------
+# the archive gate
+# --------------------------------------------------------------------------
+
+def test_the_archive_job_deletes_the_output_and_both_staged_inputs(queue):
+    fake, config, _recorded = queue()
+    args = fake.by_job_name('archive')
+    assert args[args.index('--report-proc-type') + 1] == 'REG'
+    assert '--report-archived' in args
+    deleted = [args[i + 1] for i, a in enumerate(args) if a == '--delete-after']
+    assert deleted == [config['reg_out_path'], PGS_PATH, SPEC_PATH]

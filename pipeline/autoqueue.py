@@ -25,8 +25,12 @@ from submit_uber_pipeline import default_names, object_name
 _UBER_PREFIX = 'uber-'
 
 
-def in_flight_pipeline_ids():
+def in_flight_pipeline_ids(include_stuck=False):
     """Uber job ids with at least one job still queued or running, from squeue.
+
+    `include_stuck` also counts jobs held on `DependencyNeverSatisfied`, for a
+    caller asking "does anything of this pipeline still exist?" rather than
+    "is it using a slot?".
 
     `squeue` rather than hercdb because it is authoritative about the cluster: a
     Process sits at `submitted` from the moment it is recorded until a job
@@ -62,7 +66,7 @@ def in_flight_pipeline_ids():
         # --kill-on-invalid-dep so these should not survive, but counting one as
         # in flight would permanently consume a slot -- and eight of them would
         # stop the dispatcher submitting anything while it still looked healthy.
-        if reason.strip() == 'DependencyNeverSatisfied':
+        if reason.strip() == 'DependencyNeverSatisfied' and not include_stuck:
             continue
         # `<uber job id>-<stage>` -> the id. Stage names contain hyphens
         # (`spec-failed`), so split off exactly the two leading components.
@@ -317,141 +321,3 @@ def finish_tick(layout, ledger, tick, args, submitted, candidates, in_flight,
                         'submitted': len(submitted)}, sort_keys=True) + '\n')
     except OSError as e:
         print(f'WARNING: could not write heartbeat: {e}')
-
-
-# --------------------------------------------------------------------------
-# reclaiming published datasets
-# --------------------------------------------------------------------------
-#
-# The only thing in this system that deletes a *published* dataset, so it is
-# built to refuse rather than to guess: it acts on the `.archived` markers the
-# cleanup job wrote, never on a path it inferred, and it re-checks hercdb before
-# each one. A working directory is not a candidate by construction -- no marker
-# names one -- which is what keeps the resume story safe.
-
-MARKER_SUFFIX = '.archived'
-
-
-def read_markers(shared_dir, proc_type):
-    """Every archive marker for `proc_type`, oldest first.
-
-    Returns `(marker_path, payload)` pairs. Unreadable or malformed markers are
-    skipped rather than raising: one bad file must not stop a campaign, and the
-    dataset it named simply waits for a human.
-    """
-    found = []
-    try:
-        paths = sorted(Path(shared_dir).glob(f'*{MARKER_SUFFIX}'))
-    except OSError as e:
-        print(f'WARNING: could not list {shared_dir}: {e}')
-        return []
-    for path in paths:
-        try:
-            payload = json.loads(path.read_text())
-        except (OSError, ValueError) as e:
-            print(f'WARNING: skipping unreadable marker {path.name}: {e}')
-            continue
-        if payload.get('proc_type') != proc_type:
-            continue
-        if not payload.get('output_path') or not payload.get('archived_at'):
-            print(f'WARNING: skipping incomplete marker {path.name}')
-            continue
-        found.append((path, payload))
-    return sorted(found, key=lambda pair: pair[1]['archived_at'])
-
-
-def _still_completed(backend, payload, proc_type) -> bool:
-    """Whether hercdb still reports this pipeline's Process `completed`.
-
-    Belt and braces over the marker: the marker records that the archive job
-    exited 0, this records that nothing has since marked the process failed.
-    An unreadable answer counts as "no" -- the dataset keeps its scratch copy.
-    """
-    try:
-        stages = backend.get_pipeline_stages(payload['uber_job_id']) or []
-    except Exception as e:
-        print(f"WARNING: could not re-check {payload['uber_job_id']}: {e}")
-        return False
-    return any(s.get('proc_type') == proc_type and s.get('status') == 'completed'
-               for s in stages)
-
-
-def _too_old(payload, keep_days, now) -> bool:
-    try:
-        archived = dt.fromisoformat(payload['archived_at'])
-    except ValueError:
-        return False
-    return (now - archived).total_seconds() > keep_days * 86400
-
-
-def reclaim(kind, backend, layout, ledger, tick, keep_days, cpu_job_args,
-            dry_run=False):
-    """Delete published datasets whose archive is confirmed and old enough.
-
-    Age is the only rule. A free-space rule was tried and removed: under a
-    project quota `shutil.disk_usage` reports the filesystem, which on ECC reads
-    ~985 TB against a 50 TB allocation, so any floor built on it would read as
-    protection and never fire. `keep_days` is the control.
-
-    Never deletes inline. A tick runs on a login node under a `--time` shorter
-    than its own interval, and an rmtree over tens of GB of Lustre metadata does
-    not belong there, so this submits one `pipeline_cleanup.py` job with the
-    batch and removes the markers it acted on. A marker whose job could not be
-    submitted stays on disk for the next tick.
-
-    Returns the paths handed to that job.
-    """
-    markers = read_markers(layout.shared_dir, kind.proc_type)
-    if not markers:
-        return []
-
-    now = dt.now(tz.utc)
-    selected = []
-    for path, payload in markers:
-        # Oldest first, so the first young one ends the pass.
-        if not _too_old(payload, keep_days, now):
-            break
-        if not _still_completed(backend, payload, kind.proc_type):
-            print(f"  keep {payload['output_path']}: "
-                  f"{kind.proc_type} is no longer completed")
-            continue
-        selected.append((path, payload))
-
-    if not selected:
-        return []
-
-    paths = [p['output_path'] for _m, p in selected]
-    print(f'Reclaiming {len(paths)} published dataset(s).')
-    for p in paths:
-        print(f'  reclaim {p}')
-    if dry_run:
-        return paths
-
-    from educelab.hpc.slurm import sbatch
-    from submit_uber_pipeline import _job_args
-    from common import STAGE_RESOURCES
-    try:
-        # `reclaim-<tick>` deliberately does not start with `uber-`, or
-        # in_flight_pipeline_ids() would count this job as a pipeline in flight
-        # and the throttle would shrink by one every tick it ran.
-        job_id, _ = sbatch([
-            *_job_args('reclaim', tick, cpu_job_args, layout.log_dir),
-            f'--time={STAGE_RESOURCES["cleanup"]["time"]}',
-            'pipeline_cleanup.py', *paths,
-        ])
-    except Exception as e:
-        print(f'WARNING: could not submit the reclaim job: {e}')
-        return []
-
-    for marker, payload in selected:
-        ledger.append(tick=tick, disposition='reclaimed',
-                      path=payload['output_path'],
-                      uber_job_id=payload['uber_job_id'],
-                      archived_at=payload['archived_at'], reclaim_job=job_id)
-        try:
-            marker.unlink()
-        except OSError as e:
-            # Harmless: the next tick re-reads it, finds the dataset already
-            # gone, and pipeline_cleanup treats a missing path as done.
-            print(f'WARNING: could not remove marker {marker.name}: {e}')
-    return paths

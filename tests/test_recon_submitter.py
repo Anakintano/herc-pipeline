@@ -980,3 +980,74 @@ def test_a_headless_dry_run_validates_without_queueing_or_recording(run_main):
     assert code == submit_uber_pipeline.EXIT_OK
     assert run_main.sbatch.calls == []
     assert run_main.backend.pipelines == []
+
+
+# --------------------------------------------------------------------------
+# the archive gate
+# --------------------------------------------------------------------------
+#
+# PGS reads `completed` only once its archive copy is verified: the last recon
+# job reports `archiving`, and the archive job reports `completed` after it has
+# deleted the scratch copies, so nothing can stage into a path being deleted.
+
+def queued_success_statuses(queue, monkeypatch, **overrides):
+    """{job-name suffix: $HERCDB_SUCCESS_STATUS when it was queued}."""
+    import os
+    from hercdb_status import SUCCESS_STATUS_ENV
+    seen = []
+    inner = submit_uber_pipeline.sbatch
+
+    def spy(args):
+        seen.append(os.environ.get(SUCCESS_STATUS_ENV))
+        return inner(args)
+
+    monkeypatch.setattr(submit_uber_pipeline, 'sbatch', spy)
+    fake, config, _recorded = queue(**overrides)
+    assert SUCCESS_STATUS_ENV not in os.environ
+    return dict(zip(fake.job_names(), seen)), fake, config
+
+
+def test_the_recon_jobs_report_archiving_when_an_archive_follows(queue,
+                                                                 monkeypatch):
+    statuses, _fake, _config = queued_success_statuses(queue, monkeypatch)
+    assert {statuses[name] for name in RECON_JOBS} == {'archiving'}
+    assert statuses['stage'] is None
+    assert statuses['archive'] is None
+
+
+def test_without_an_archive_the_recon_jobs_report_completed(queue, monkeypatch):
+    statuses, _fake, _config = queued_success_statuses(
+        queue, monkeypatch, archive=False)
+    assert set(statuses.values()) == {None}
+
+
+def test_the_archive_job_is_the_gate_and_deletes_both_scratch_copies(queue):
+    fake, config, _recorded = queue()
+    args = fake.by_job_name('archive')
+    assert args[args.index('--report-proc-type') + 1] == 'PGS'
+    assert '--report-archived' in args
+    deleted = [args[i + 1] for i, a in enumerate(args) if a == '--delete-after']
+    assert deleted == [config['pgs_out_path'], f'Dailies/{RAW_PATH}']
+
+
+def test_without_staging_the_input_is_not_deleted(queue):
+    fake, config, _recorded = queue(stages=stages(staging=False))
+    args = fake.by_job_name('archive')
+    deleted = [args[i + 1] for i, a in enumerate(args) if a == '--delete-after']
+    assert deleted == [config['pgs_out_path']]
+
+
+def test_the_archive_command_is_saved_for_the_sweep(queue):
+    fake, config, _recorded = queue()
+    record = json.loads(
+        (queue.layout.shared_dir / 'uber-test.archive.json').read_text())
+    assert record['proc_type'] == 'PGS'
+    assert record['out_path'] == config['pgs_out_path']
+    assert record['cmd'][0] == 'pipeline_transfer.py'
+    assert fake.by_job_name('archive')[-len(record['cmd']):] == record['cmd']
+
+
+def test_the_sentinel_does_not_watch_the_archive(queue):
+    fake, _config, _recorded = queue()
+    archive_id = f'{1000 + ALL_JOBS.index("archive") + 1}'
+    assert not any(archive_id in a for a in fake.by_job_name('recon-failed'))
