@@ -61,11 +61,9 @@ def in_flight_pipeline_ids(include_stuck=False):
         name, _, reason = line.strip().partition('|')
         if not name.startswith(_UBER_PREFIX):
             continue
-        # A job whose dependency can never be satisfied is not work in progress,
-        # it is wreckage from a pipeline that already failed. Stage jobs carry
-        # --kill-on-invalid-dep so these should not survive, but counting one as
-        # in flight would permanently consume a slot -- and eight of them would
-        # stop the dispatcher submitting anything while it still looked healthy.
+        # Wreckage from a failed pipeline, not work in progress. Counting it
+        # would hold a slot forever, and enough of them would stop the
+        # dispatcher submitting.
         if reason.strip() == 'DependencyNeverSatisfied' and not include_stuck:
             continue
         # `<uber job id>-<stage>` -> the id. Stage names contain hyphens
@@ -100,7 +98,7 @@ class Ledger:
             print(f'WARNING: could not write ledger {self.path}: {e}')
 
     def capped_paths(self):
-        """Dataset paths already recorded as retry-capped.
+        """Dataset paths already recorded as retry-capped, and not seen live since.
 
         A parked dataset stays on the work-list and sorts to the front, so every
         later tick walks past it again. Recording it once keeps the ledger a
@@ -119,6 +117,8 @@ class Ledger:
                         continue
                     if rec.get('disposition') == 'retry-capped' and rec.get('path'):
                         capped.add(rec['path'])
+                    elif rec.get('disposition') == 'published':
+                        capped.difference_update(rec.get('paths') or [])
         except FileNotFoundError:
             pass
         except OSError as e:
@@ -247,23 +247,18 @@ def submit_one(kind, queue_pipeline, row, layout, dry_run, record, ledger, tick)
     config = {
         'pipeline_name': pipeline_name,
         'object_name': object_name(tray),
-        # queue_pipeline reads only `path` off this, and sends it back to hercdb
-        # unmodified -- the re-rooting for Globus happens inside. A work-list row
-        # names one raw dataset, so this keys on the pipeline's single input; a
-        # multi-input pipeline needs a wrapper that builds its own config.
+        # Sent back to hercdb unmodified; re-rooting for Globus happens inside
+        # queue_pipeline. One row names one raw dataset, so this suits
+        # single-input pipelines only.
         kind.inputs[0].key: {'path': row['path']},
         'group_title': group_title,
         'item_title': item_title,
         'artifact_uuid': row['uuid'],
     }
 
-    # The id is minted here rather than inside queue_pipeline so the ledger entry
-    # can be written *before* anything is queued. Order matters: a crash after
-    # sbatch but before the log would leave jobs running that no later tick knows
-    # about, and the dataset -- still `submitted` in hercdb, so still on the
-    # work-list -- would be queued a second time. The reverse gap is harmless: a
-    # record naming an id that never reached the scheduler matches nothing in
-    # squeue, so the dataset is simply picked up again next tick.
+    # Minted here so the ledger entry is written before anything is queued. A
+    # crash in between then leaves a harmless unused id, not jobs no later tick
+    # knows about.
     uber_job_id = 'uber-' + str(uuid.uuid4())[:8]
     ledger.append(tick=tick, disposition='queued', path=row['path'],
                   uuid=row['uuid'], pherc=row['pherc'], cornice=row['cornice'],

@@ -15,7 +15,6 @@ Skipped when the pipeline extra isn't installed, like the other pipeline suites.
 """
 import json
 import struct
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest

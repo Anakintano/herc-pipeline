@@ -109,6 +109,16 @@ def test_newest_usable_is_newest_by_natsorted_path():
     assert picked['path'] == 'Processed/PHerc0037/PGS/a_recon_10'
 
 
+def test_newest_usable_ranks_the_timestamp_above_the_name():
+    """A tray renamed in hercdb gets new datasets under a new name, which may
+    sort below the old one."""
+    picked = worklist.newest_usable([
+        ds('Processed/PHerc0176/PGS/PHerc0176Cr10_recon_20260927_181118'),
+        ds('Processed/PHerc0176/PGS/PHerc0176Cr03_recon_20261214_090000')])
+    assert picked['path'] == (
+        'Processed/PHerc0176/PGS/PHerc0176Cr03_recon_20261214_090000')
+
+
 def test_newest_usable_skips_past_an_unusable_newest():
     picked = worklist.newest_usable([
         ds('Processed/PHerc0037/PGS/a_recon_3', complete=False),

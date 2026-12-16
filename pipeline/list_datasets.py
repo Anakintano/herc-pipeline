@@ -28,11 +28,9 @@ from common import (dataset_status, record_name, record_sort,
                     setup_logging)
 from hercdb_backend import make_backend, add_backend_args
 
-# Dataset types, keyed by the short name --type takes. The values are hercdb
-# node labels, which is what a dataset record's `type` field holds -- note that
-# flatbeds are labelled FlatbedScanDataset, not FlatbedScan (see the DatasetType
-# name-vs-value note in hercdb_backend.py). Iteration order is the order type
-# groups are printed in: the two the pipeline consumes first.
+# Dataset types by the short name --type takes, in print order. Values are
+# hercdb node labels, so flatbeds are FlatbedScanDataset (see
+# hercdb_backend.py).
 DS_TYPES = {
     'pgs': 'PGSRaw',
     'spectral': 'SpectralRaw',
@@ -260,10 +258,8 @@ def main():
     args = parser.parse_args()
     setup_logging(args.log_level, exclude=['neo4j', 'asyncio', 'globus_sdk'])
 
-    # --json owns stdout, so every human-facing line -- progress, warnings, the
-    # fuzzy-match candidate list -- moves to stderr or it would corrupt the
-    # document. For the same reason --json never prompts: there would be nothing
-    # readable on stdout to prompt about.
+    # --json owns stdout, so everything for people goes to stderr, and it never
+    # prompts.
     if args.json:
         global _STREAM
         _STREAM = sys.stderr
@@ -299,10 +295,9 @@ def main():
         elif artifacts:
             print_artifacts(artifacts, hidden)
         elif code == EXIT_OK and (hidden or types):
-            # The P.Herc. is real and has datasets; the filters removed them
-            # all. Say so, rather than printing an empty block that reads like
-            # nothing was ever scanned. (An unfiltered empty result has already
-            # reported itself from fetch_pherc.)
+            # The filters removed every dataset. Say so, or an empty block reads
+            # as "never scanned". (fetch_pherc has already reported an
+            # unfiltered empty result.)
             note = f'{hidden} incomplete/unusable hidden' if hidden \
                 else 'none of the requested type(s)'
             emit(f'P.Herc. {name}: no datasets matched ({note}).')

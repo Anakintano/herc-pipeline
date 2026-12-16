@@ -22,7 +22,6 @@ nothing else in the repo enforces them:
 Skipped when the pipeline extra isn't installed, since the modules under test
 import educelab-hpc and friends.
 """
-import json
 from pathlib import Path
 
 import pytest

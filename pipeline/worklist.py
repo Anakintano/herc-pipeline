@@ -20,21 +20,12 @@ input.
 `newest_usable()` stays here for `deploy_autoqueue`, which still picks per
 artifact.
 """
-from natsort import natsorted
-
-from common import dataset_is_usable
+from common import dataset_is_usable, newest_first
 
 
 def newest_usable(datasets):
-    """The dataset `select_dataset()` would have put first, or None.
-
-    Newest-first by path rather than by date: these are timestamped output
-    directories (`<name>_<suffix>_<ts>`), so the path *is* the chronology, and
-    natsort is what keeps `_9` before `_10`.
-    """
-    datasets = natsorted(datasets or [], reverse=True,
-                         key=lambda ds: ds.get('path') or '')
-    for ds in datasets:
+    """The dataset `select_dataset()` would have put first, or None."""
+    for ds in newest_first(datasets):
         if dataset_is_usable(ds):
             return ds
     return None

@@ -41,6 +41,7 @@ from common import (Layout, REL_PROCESSED_DIR, PROCESSED_TYPE_PGS,
                     PROCESSED_TYPE_SPEC, PROCESSED_TYPE_REG,
                     PROCESSED_TYPE_WEB,
                     STAGE_RESOURCES, default_stages, dataset_is_usable,
+                    newest_first,
                     record_name, record_sort,
                     REL_RAW_DIR_PGS, REL_RAW_DIR_SPEC, raw_dataset_path,
                     processed_rel_dir, setup_logging, save_config_file,
@@ -49,34 +50,20 @@ from educelab.globus import config as globus_config, login as globus_login
 from hercdb_backend import make_backend, add_backend_args, export_client_env
 from _hercdb_compat import check_hercdb_version
 
-# Dataset-type identifiers understood by both hercdb backends. Spelled once, here,
-# because the two resolve them differently -- the direct backend by DatasetType
-# *value*, the REST server by DatasetType *name* -- so a member whose name and
-# value disagree works through one backend and raises through the other. See
-# hercdb_backend's module docstring.
+# hercdb dataset types. The direct backend looks them up by value and REST by
+# name, so only types where the two match work with both.
 PGS_RAW = 'PGSRaw'
 SPECTRAL_RAW = 'SpectralRaw'
 
-# The processed counterparts, consumed by submit_registration_pipeline.py and
-# submit_webify_pipeline.py, which run over published datasets rather than raw
-# scans. A record of any of these types must carry `complete`
-# (common.dataset_is_usable() filters the picker on it, so records without it are
-# invisible) and a data-root-relative `path` -- the `output_path` the producing
-# pipeline recorded, with no Dailies-style re-rooting (see
-# common.raw_dataset_path).
-#
-# `Registered` is the odd spelling: hercdb names the registration *output* type
-# that way, not `RegistrationProcessed`, and the name is what both backends
-# resolve on -- see hercdb_backend's module docstring.
+# Published datasets, the inputs to registration and webify. Records need
+# `complete` and a path relative to the data root. Registration's output is
+# `Registered`, not `RegistrationProcessed`.
 PGS_PROCESSED = 'PGSProcessed'
 SPECTRAL_PROCESSED = 'SpectralProcessed'
 REGISTRATION_PROCESSED = 'Registered'
 
-# Exit codes for an unattended batch run (see add_headless_args()). There is no
-# duplicate protection anywhere below -- a resubmitted batch mints fresh job ids
-# and fresh timestamped datasets rather than colliding with the first run -- so
-# the exit code is the only thing telling a caller whether a retry is safe.
-# Same convention as list_datasets.py: 0 fine, 1 trouble, 2 refused.
+# Exit codes for unattended runs: 0 fine, 1 trouble, 2 refused. Nothing prevents
+# duplicates, so this is how a caller knows if a retry is safe.
 EXIT_OK = 0
 EXIT_PARTIAL = 1
 EXIT_REJECTED = 2
@@ -405,8 +392,7 @@ def select_dataset(tray, ds_type):
     _require_backend()
     datasets = backend.get_datasets_for_educelabid(tray['uuid'], ds_type) or []
 
-    # sort by path, newest first
-    datasets = natsorted(datasets, reverse=True, key=lambda x: x.get('path') or '')
+    datasets = newest_first(datasets)
 
     # select dataset
     filtered = [ds for ds in datasets if dataset_is_usable(ds)]
@@ -565,18 +551,9 @@ def configure_pipeline(tray):
             'item_title': item_title, 'artifact_uuid': tray['uuid']}
 
 
-# Keys carried over from a saved batch file into a new submission. REQUIRED is
-# what queue_pipeline() needs to run at all; OPTIONAL is kept when present so a
-# reloaded batch behaves like the run that produced it -- artifact_uuid keeps
-# hercdb recording working, object_name keeps a reloaded batch publishing where
-# the original did, and stages (with the matching *_out_path) preserves any stage
-# the saved run had disabled. Everything else in a saved config is dropped
-# deliberately: uber_job_id must be new for each submission, and
-# use_gpu/dry_run/partitions come from the current command line.
-#
-# The `*_out_name` keys are the pre-object-layout spelling of `*_out_path`, still
-# accepted so a config saved before that change keeps resolving to the flat
-# `Processed/<TYPE>/` tree its run actually published to. See queue_pipeline().
+# Keys kept when a saved batch file is reloaded; ids and run options must be
+# new. `*_out_name` is the older spelling of `*_out_path`, for configs saved
+# before the per-object layout.
 _CFG_REQUIRED_KEYS = ('pipeline_name', 'pgs', 'spec', 'group_title',
                       'item_title')
 _CFG_OPTIONAL_KEYS = ('artifact_uuid', 'object_name', 'stages',
@@ -691,10 +668,8 @@ def pipeline_from_config(cfg, required=None, optional=None):
             f'config is missing required key(s): {", ".join(missing)}')
     pipeline = {k: cfg[k] for k in required}
     pipeline.update({k: cfg[k] for k in optional if k in cfg})
-    # Checked beside object_name rather than only in the headless preflight:
-    # both are single directory names, both reach here on every reload, and a
-    # config that would publish outside its object directory should be refused
-    # wherever it is replayed.
+    # Checked on every reload, like object_name: both are single directory
+    # names, and a bad one would publish outside its object directory.
     if 'pipeline_name' in pipeline:
         problem = _single_component_problem(pipeline['pipeline_name'],
                                             'pipeline_name')
@@ -1037,13 +1012,8 @@ def prompt_save_configs():
     return cfgs_path, save_configs
 
 
-# Pipelines fully recorded in hercdb since the last reset_record_tally(). Counted
-# on the module rather than returned because queue_pipeline() is what calls
-# _record_pipeline(), and its return value is the config the batch file is saved
-# from. An unattended run needs the count for its closing summary: recording
-# failures are warnings on purpose (the jobs are already in the scheduler by
-# then, so a recording problem must never abort the rest of a batch), and a
-# warning nobody reads is exactly what report_headless_batch() exists to catch.
+# Pipelines recorded in hercdb since the last reset_record_tally(). Recording
+# failures are only warnings, so unattended runs report this count.
 _n_recorded = 0
 
 # Pipelines that *asked* to be recorded over the same window, and so the
@@ -1094,10 +1064,8 @@ def _record_pipeline(uber_job_id, artifact_uuid, start_iso, stages):
                        'recording.</ansiyellow>'))
         return
 
-    # The backends map "not found" to None, but anything else -- a 5xx, an
-    # expired token, a dropped connection -- arrives as an exception. The jobs
-    # are already in the scheduler by the time we get here, so catch it: a
-    # recording problem must never abort the rest of the batch.
+    # The backends return None for "not found" but raise on anything else. The
+    # jobs are already queued, so a recording problem mustn't stop the batch.
     try:
         pl = backend.initialize_pipeline(
             uber_job_id, artifact_uuid, start_iso,
@@ -1421,13 +1389,8 @@ class StageQueue:
                 *_job_args(self.uber_job_id, name, self.cpu_job_args,
                            self.log_dir),
                 *_dependency('afterok', deps),
-                # Without this a stage whose upstream failed sits PENDING with
-                # DependencyNeverSatisfied indefinitely (this site does not set
-                # kill_invalid_depend globally). Harmless interactively -- an
-                # operator notices and cancels -- but unattended those zombies
-                # accumulate, and anything counting `uber-*` jobs in squeue to
-                # decide how much is in flight would fill its quota with them and
-                # quietly stop submitting.
+                # Otherwise a job whose upstream failed stays pending forever.
+                # Unattended, those pile up and look like work in flight.
                 '--kill-on-invalid-dep=yes',
                 *alloc,
                 f'--time={res["time"]}',
@@ -1486,10 +1449,7 @@ def submit_recon_chain(submit, uber_job_id, plan, recon_args, upstream_deps,
             *_job_args(uber_job_id, f'recon-{stage.name}', alloc, log_dir,
                        mail=False),
             *_dependency('afterok', deps),
-            # Same reason as StageQueue.stage: without it a stage whose upstream
-            # failed sits PENDING with DependencyNeverSatisfied indefinitely. One
-            # failed chain strands up to four of these, so unattended they
-            # accumulate faster here than anywhere else.
+            # As in StageQueue.stage. One failed chain can strand four of these.
             '--kill-on-invalid-dep=yes',
             f'--cpus-per-task={stage.cpus}',
             f'--mem={stage.mem}',
@@ -1501,14 +1461,8 @@ def submit_recon_chain(submit, uber_job_id, plan, recon_args, upstream_deps,
         stage_ids[stage.name] = job_id
         deps = [job_id]
 
-    # Failure sentinel. An OOM-killed stage job reports nothing (it never runs
-    # Python again), and every job after it is cancelled for
-    # DependencyNeverSatisfied -- so without this, a failed reconstruction
-    # leaves its hercdb Process at `submitted` forever and nobody is mailed.
-    #
-    # Named `recon-failed` rather than `pgs-failed` because it covers only these
-    # jobs: this caller's transfers report no proc_type (see _transfer_args), so
-    # they are not part of the PGS stage the way a stage submitter's are.
+    # An OOM-killed job can't report, so this one marks the run failed in hercdb
+    # and sends the email. It covers only the recon jobs, hence `recon-failed`.
     sentinel_id = None
     if sentinel:
         sentinel_id = submit_failure_sentinel(
@@ -1522,22 +1476,13 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
                    object_name=None, use_gpu=True, dry_run=False,
                    cpu_partition=None, gpu_partition=None, artifact_uuid=None,
                    record=True, layout=None, **kwargs):
-    # `object_name` shadows the module-level object_name() for the body of this
-    # function. It has to: the parameter name is the config key, and configs are
-    # splatted in as **p. Nothing here needs the function -- a tray record is not
-    # in scope by this point.
-    #
-    # Backstop gate (Phase 1): both submitters resolve this in
-    # pipeline_from_config() and resubmit_uber_pipeline.py after every edit, so
-    # reaching here unresolved means a direct or programmatic caller. Raising is
-    # safe -- nothing has been queued and no id log is open yet.
+    # The parameter shadows object_name() because it is also the config key. The
+    # submitters resolve it earlier; raising here is safe, as nothing is queued
+    # yet.
     object_name = _require_object_name(object_name, group_title)
 
-    # The cluster this run submits against, as a value: every account,
-    # partition, gres, container and absolute path below comes off it, so one
-    # pipeline cannot end up half on one cluster and half on another. main()
-    # resolves it from --cluster and passes it down; the fallback resolves the
-    # same way `main()` would, for a direct or programmatic caller.
+    # Every account, path and container below comes from this one profile, so a
+    # run can't mix clusters. The fallback is for direct callers.
     if layout is None:
         profile = cluster.load_profile()
         cluster.export_cluster(profile)
@@ -1550,12 +1495,9 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
     if gpu_partition is None:
         gpu_partition = profile.gpu_partition
 
-    # Allocation args for the recon chain's two CUDA jobs: densify and refine.
-    # Both run OpenMVS binaries that a CUDA build of the container links against
-    # libcuda, so they need a node with a driver -- refine's first split run
-    # died on `libcuda.so.1: cannot open shared object file`. The rest of the
-    # chain is CPU-only, so --no-gpu moves only those two onto the CPU account
-    # and partition rather than the whole reconstruction.
+    # For densify and refine, which need a node with a GPU driver. --no-gpu
+    # moves only those two to the CPU partition; everything else is already
+    # there.
     gpu_enabled_job_args = [
         '-A', profile.gpu_account if use_gpu else profile.cpu_account,
         '-p', gpu_partition if use_gpu else cpu_partition,
@@ -1563,10 +1505,8 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
     if use_gpu:
         gpu_enabled_job_args.append(f'--gres={profile.gpu_gres}')
 
-    # CPU-only jobs (transfer/spectral/registration/webify/archive) run on the
-    # CPU account and partition. The account was previously fixed by the
-    # #SBATCH -A header in each script; it's now passed explicitly so it tracks
-    # the active cluster profile.
+    # For the CPU-only jobs: transfers, spectral, registration, webify and
+    # archive.
     cpu_job_args = ['-A', profile.cpu_account, '-p', cpu_partition]
     g = ' [G]' if use_gpu else ''
 
@@ -1612,14 +1552,9 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
     run_prep = config['stages']['prep']['enabled']
     run_archive = config['stages']['archive']['enabled']
 
-    # Published dataset paths, relative to the data root. One string addresses a
-    # dataset everywhere -- under the data dir on the cluster, under the collection's
-    # basedir on the archive, in the saved config, in metadata.json's
-    # parents[].path and in hercdb -- because the two trees mirror each other.
-    #
-    # This is also the authoritative location: it is passed to the stage job as
-    # --processed-root, rather than both sides independently composing a path from
-    # the same constant and agreeing by luck.
+    # Relative to the data root, so one path works on the cluster, the archive,
+    # in metadata and in hercdb. Passed to stage jobs as --processed-root, so
+    # they don't work it out themselves.
     def out_path(stage, type_name, suffix, label, enabled):
         """Where this stage's dataset is, whether we are about to produce it or not.
 
@@ -1659,15 +1594,9 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
     pgs_uuid, spec_uuid, reg_uuid, prep_uuid = (
         pipeline_meta.new_dataset_uuid() for _ in range(4))
 
-    # Resolve stage containers up front (newest version-sorted match per name)
-    # so a missing or misnamed .sif fails here, interactively on the login node,
-    # instead of hours into the queued pipeline. Each is passed explicitly to
-    # the stage job so the whole run pins one consistent set even if a newer
-    # container lands mid-run. Only the containers the submitted stages need are
-    # resolved. A dry run resolves them too -- that's the preflight check worth
-    # having -- but reports a miss instead of exiting (see
-    # _resolve_stage_container); the resolved paths go unused there, since no
-    # job is queued.
+    # Resolved now so a missing container fails at submission, and passed to the
+    # jobs so a newer one can't be picked up mid-run. Only for the stages
+    # submitted; a dry run reports a miss instead of exiting.
     pgs_recon_c = rt_c = spec_an_c = prep_c = None
     containers_dir = profile.containers_dir
     if run_pgs or run_reg:
@@ -1676,10 +1605,8 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
         rt_c = _resolve_stage_container('registration-toolkit', containers_dir,
                                         dry_run)
     if run_reg:
-        # The camera file the REG stage reads, checked here for the same reason
-        # and reported the same way: it is deployed to the cluster's configs dir
-        # rather than shipped with the code, and a cluster it was never copied to
-        # would otherwise take the recon and spectral stages first and then fail.
+        # Deployed to each cluster rather than shipped with the code, so check
+        # it now instead of failing after recon and spectral have run.
         problem = pipeline_registration.camera_file_problem(profile)
         if problem is not None:
             if dry_run:
@@ -1695,10 +1622,8 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
     if run_prep:
         prep_c = _resolve_stage_container('preppy', containers_dir, dry_run)
 
-    # Resolve the recon stage jobs up front, for the same reason as the
-    # containers: the operator's extra recon flags decide the pipeline shape,
-    # and therefore which stage jobs exist at all. A flag that can't be read
-    # that way has to fail here, not in the third job of a chain.
+    # The extra recon flags decide which stage jobs exist, so a bad one has to
+    # fail here, not partway down the chain.
     recon_plan = None
     if run_pgs:
         try:
@@ -1727,10 +1652,8 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
                        layout.log_dir,
                        gpu_gres=profile.gpu_gres)
 
-    # Stage data: always the raw inputs, plus any pre-processed dataset this run
-    # is reusing rather than generating. Webify output is ignored -- nothing
-    # depends on the last stage. These are already relative to the data root,
-    # which is what a transfer item is on either endpoint.
+    # The raw inputs, plus any processed dataset being reused. Webify's output
+    # is left out, since nothing depends on it.
     data_paths = [str(raw_dataset_path(pgs['path'], REL_RAW_DIR_PGS)),
                   str(raw_dataset_path(spec['path'], REL_RAW_DIR_SPEC))]
     data_paths.extend(str(path) for is_enabled, path in (
@@ -1744,10 +1667,8 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
                        f'Data staging ({uber_job_id})', data_paths),
         enabled=run_staging)
 
-    # Queue the 3D recon jobs: one per stage, each sized for the stages it runs,
-    # chained so the next starts only if the previous one succeeded. pgs_id is
-    # the last stage's id -- the job that publishes the dataset -- so everything
-    # downstream depends on it and it is the id recorded for the PGS process.
+    # One job per stage, each starting only if the last succeeded. pgs_id is the
+    # publishing job: later stages depend on it and hercdb records it.
     pgs_raw_path = data_dir / raw_dataset_path(pgs['path'], REL_RAW_DIR_PGS)
     pgs_id = None
     config['pgs_out_path'] = str(pgs_out_path)
@@ -1855,17 +1776,9 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
     if not dry_run:
         id_log.close()
 
-    # Record the submitted pipeline + processes in hercdb. Off by default under
-    # --dry-run, but callers can opt in to verify the write path before a real
-    # submission, in which case the placeholder slurm ids printed above are what gets
-    # recorded. Stages go in dependency order.
-    #
-    # Output paths are data-root-relative, matching the config and metadata.json's
-    # parents[].path; raw *input* paths stay exactly as hercdb recorded them (see
-    # common.raw_dataset_path) or the lookup misses. REG/WEB's input lists are string
-    # keys into their upstream processes' recorded output paths, so a
-    # pre-object-layout dataset reused across pipelines logs "missing input dataset
-    # or upstream output". Accepted: the database is still WIP.
+    # Off by default for a dry run. Raw input paths must stay exactly as hercdb
+    # recorded them. REG and WEB name upstream stages instead, so reusing an
+    # older-layout dataset logs "missing input dataset"; that is accepted.
     if record:
         stages_to_record = []
         if run_pgs:
@@ -1890,10 +1803,8 @@ def queue_pipeline(pipeline_name, pgs, spec, group_title, item_title,
 
 
 def main():
-    # Line-buffer stdout. prompt_toolkit's print_fmt flushes on every call
-    # while plain print() block-buffers whenever stdout isn't a TTY, so piping
-    # or redirecting a run (`| tee submit.log`) otherwise reorders the warnings
-    # relative to the surrounding output.
+    # prompt_toolkit flushes every line but print() doesn't when piped, which
+    # would put warnings out of order.
     sys.stdout.reconfigure(line_buffering=True)
 
     parser = argparse.ArgumentParser()
@@ -1929,12 +1840,8 @@ def main():
     args = parser.parse_args()
     setup_logging(args.log_level, exclude=['neo4j', 'asyncio', 'globus_sdk'])
 
-    # Resolve the cluster once, up front, and pin it so the queued worker jobs
-    # inherit the same one via --export=ALL. --cluster wins, then $EL_CLUSTER,
-    # then the config's active key. Everything per-cluster below -- accounts,
-    # partitions, gres, containers, every absolute path -- is read off this
-    # profile and its layout, so there is nothing left that could still be
-    # answering for a different cluster.
+    # Resolved once and pinned so queued jobs inherit it. --cluster wins, then
+    # $EL_CLUSTER, then the config's active key.
     profile = cluster.load_profile(args.cluster)
     cluster.export_cluster(profile)
     layout = Layout(profile)
@@ -2006,12 +1913,8 @@ def main():
         layout.log_dir.mkdir(parents=True, exist_ok=True)
         layout.shared_dir.mkdir(parents=True, exist_ok=True)
 
-    # Whether to record in hercdb. Unset (None) means "use the default for this
-    # kind of run": on for a real submission, off for a dry run -- a dry run
-    # should have no side effects, and records written with placeholder slurm ids
-    # can only be removed by an admin running el-hercdb-pipeline-cleanup.
-    # Explicitly passing --record-pipeline with --dry-run still writes them, so
-    # the write path can be verified before a real submission.
+    # Unset means on for a real run and off for a dry run, whose placeholder
+    # records only an admin can remove. Both flags together test the write path.
     record = args.record_pipeline
     if record is None:
         record = not args.dry_run

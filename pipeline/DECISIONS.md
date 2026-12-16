@@ -10,6 +10,7 @@ something.
 - [Stage sizing](#stage-sizing)
 - [Container version pins](#container-version-pins)
 - [Mesh budgets](#mesh-budgets)
+  - [Why mesh smoothing is off](#why-mesh-smoothing-is-off)
   - [Coarsening refine's input](#coarsening-refines-input)
   - [Why the deviation budget stopped being searched for](#why-the-deviation-budget-stopped-being-searched-for)
   - [Choosing the 0.1 cm budget](#choosing-the-01-cm-budget)
@@ -19,6 +20,8 @@ something.
 - [Cheirality gate](#cheirality-gate)
 - [Cluster resolution](#cluster-resolution)
 - [Ground removal](#ground-removal)
+- [IR940 enhancement](#ir940-enhancement)
+- [Registration gates](#registration-gates)
 - [Web deployment](#web-deployment)
 
 ## Stage sizing
@@ -27,8 +30,9 @@ The `RECON_STAGES` table in `pipeline_recon.py`. Provenance of each `observed`
 range in the README's table:
 
 - **`calibrate`, `densify`, `reconstruct`** — the range across ~122 840-image
-  reconstructions in two batches, 2026-07-31..09-01 and 2026-09-09. The logs are
-  the comment above `RECON_STAGES`.
+  reconstructions in two batches, 2026-07-31..09-01 and 2026-09-09.
+  `reconstruct` peaks at 73.3 GiB in the Delaunay step, about 0.99 GiB per million
+  dense points, so the dense cloud is what moves it.
 - **`refine`** (`04:30:00`) — its two stages measured separately. `coarsen` is the
   2026-09-09 batch of twelve; `refine` is 2026-07-31's, because every refine job
   of that batch hung in OpenMVS's scale loop and was cancelled by hand. **This is
@@ -98,6 +102,10 @@ pass the stage becomes `coarsen`-shaped, which does 34.5M-face inputs in
 8m39s–20m44s, so 10.5–17.7M would be **4–12 min**. `decimate_rounds` in the
 dataset record is the tell.
 
+To re-size from a new batch, read each job's peak from its stage entry
+(`environment.stages[].peak_rss_kb`) and pgs-recon's own per-stage figures from
+`pipeline/logs/`.
+
 ## Container version pins
 
 `common.CONTAINER_MIN_VERSIONS`. 2.0.0 is unreleased, so the pins name prereleases
@@ -155,6 +163,15 @@ convention and flattens the texture to an orientation unrelated to the mesh
 `pgs-sfm-orient` just oriented — mirrored, on our scans.
 
 ## Mesh budgets
+
+### Why mesh smoothing is off
+
+`MVS_SMOOTH_DEFAULT = 0`, where pgs-recon defaults to 2. That default runs OpenMVS's
+`PMP::smooth_shape`, which ran out of memory on ~16% of `reconstruct` jobs whatever
+their `--mem`. The meshes it did finish decimated 2–37× slower in `refine`, which put
+82% of the Osloense refines past their wall time. Turning it off fixed both across
+seven paired reconstructions. The cost is a refined mesh ~18% coarser on the object,
+which is below what this capture resolves.
 
 ### Coarsening refine's input
 
@@ -599,6 +616,26 @@ spent on empty bed.
 default was tuned on report ~0.13. Above 0.4 the fit is refused outright: the
 residuals have stopped hugging a sheet and are filling the band, which means the
 surface bent into the object (uniform over the band would be 0.577).
+
+**Why `--gp-threshold` is 0.02.** Noise perpendicular to the bed is 17–25 µm rms, so
+0.02 cm is 8–12 sigma. 0.01–0.05 works. At 0.005 the fit was refused on four scans in
+seven, and at 0.1 removal reached into the artifact on two in seven.
+
+**Why `--filter-cc-area` is 0.5.** It sits under the ~1 cm² of a 1×1 cm fragment and
+about 500× above the debris: on the Fackelmann tray's 16.7M-face mesh, the surface is
+one 3315 cm² component and the other seven are under 0.001 cm² each.
+
+## IR940 enhancement
+
+Capture 1 is fixed-exposure on this rig, which puts the fragment inside raw
+[0.063, 0.19] on every scan measured. `IR940_CONVERT_ARGS` spends its output range
+there and compresses the mount and highlights above it.
+
+## Registration gates
+
+The expected standoff was validated on twelve datasets whose mesh Z extent ran
+1.55–3.85 cm, and it varied by sd 0.395 cm across the corpus. The same camera serves
+every band because the 940 and 1050 frames differ by a median of only 0.17–0.23 px.
 
 ## Web deployment
 

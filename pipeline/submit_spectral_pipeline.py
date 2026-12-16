@@ -57,29 +57,15 @@ from submit_uber_pipeline import (SPECTRAL_RAW,
 # that produces a dataset; see queue_pipeline() for why it can't be disabled.
 STAGE_KEYS = ('staging', 'spec', 'archive')
 
-# Keys carried over from a saved batch file into a new submission. REQUIRED is
-# what queue_pipeline() needs to run, OPTIONAL is kept when present so a reloaded
-# batch behaves like the run that produced it. uber_job_id, dry_run and
-# cpu_partition are deliberately dropped -- the id must be new each submission,
-# the other two come from the current command line.
-#
-# `spec_out_path` is dropped too, unlike in the uber submitter, where it names an
-# existing dataset to reuse when the spectral stage is disabled; here that stage
-# can never be disabled. A saved config still *records* the path its run
-# produced; it just isn't an input. `object_name` is carried over, since it
-# decides where a resubmission publishes.
+# Keys kept when a saved batch file is reloaded. The job id must be new and run
+# options come from the command line. The output path is recorded but never an
+# input, as its stage always runs.
 _CFG_REQUIRED_KEYS = ('pipeline_name', 'spec', 'group_title', 'item_title')
 _CFG_OPTIONAL_KEYS = ('artifact_uuid', 'object_name', 'stages')
 
-# What an entry must carry to be submitted unattended, on top of loading at all.
-# A superset of _CFG_REQUIRED_KEYS in two ways: every value must actually be
-# there (a key present and blank is a generator bug, and nobody proofreads a
-# generated file), and artifact_uuid is required rather than optional -- without
-# it _record_pipeline() only warns, which unattended means a live pipeline hercdb
-# has never heard of.
-#
-# `spec` is listed separately because the check differs: it must be the dataset
-# object queue_pipeline() reads a `path` out of, not a bare string.
+# Also required, and non-blank, when unattended. Without artifact_uuid the run
+# would never be recorded in hercdb. The dataset is checked separately, since it
+# must be an object with a `path`.
 _HEADLESS_REQUIRED_KEYS = ('pipeline_name', 'group_title', 'item_title',
                            'artifact_uuid')
 _HEADLESS_DATASET_KEYS = ('spec',)
@@ -168,13 +154,9 @@ def configure_pipeline(tray):
 
     pname, group_title, item_title = prompt_names(tray)
 
-    # group_title/item_title label the pipeline in this script's output and in
-    # the saved config. Unlike the uber pipeline, where they are passed to
-    # pipeline_webify.py, nothing downstream here consumes them -- they are
-    # still prompted for so a batch reads the same in both tools' logs.
-    #
-    # object_name is not prompted for, in either submitter: it decides where the
-    # data lands, so it comes from the structured tray record.
+    # The titles only label the run in logs and the saved config. object_name is
+    # never prompted for: it decides where data lands, so it comes from the tray
+    # record.
     return {'pipeline_name': pname, 'object_name': object_name(tray),
             'spec': spec, 'group_title': group_title,
             'item_title': item_title, 'artifact_uuid': tray['uuid']}
@@ -205,10 +187,7 @@ def queue_pipeline(pipeline_name, spec, group_title, item_title,
     if cpu_partition is None:
         cpu_partition = profile.cpu_partition
 
-    # Every job in this pipeline is CPU-only: the staging and archive transfers
-    # are Globus, and spectral enhancement is ImageMagick work inside the
-    # spectral-analysis container. Nothing touches CUDA, so there is no GPU
-    # account, partition or gres to choose.
+    # Nothing in this pipeline uses CUDA, so every job is CPU-only.
     cpu_job_args = ['-A', profile.cpu_account, '-p', cpu_partition]
 
     # create uber job ID
@@ -236,21 +215,15 @@ def queue_pipeline(pipeline_name, spec, group_title, item_title,
         'uber_job_id': uber_job_id,
         'artifact_uuid': artifact_uuid,
     }
-    # Project whatever we were handed onto the stages this pipeline actually
-    # has. An uber config loads here (see the module docstring), and its
-    # `stages` carries pgs/reg/prep entries that nothing below reads -- keeping
-    # them would write stages that never ran into the config we save. A stage
-    # missing from the incoming dict defaults to enabled, the same as when no
-    # stages are given at all, so a config naming only the stage it wants to
-    # change can't KeyError on the ones it left out.
+    # Keep only the stages this pipeline has, so the saved config doesn't list
+    # stages that never ran. A stage missing from the input defaults to enabled.
     given = kwargs.get('stages') or {}
     config['stages'] = {k: given.get(k, {'enabled': True, 'flags': []})
                         for k in STAGE_KEYS}
 
-    # --archive/--no-archive, when it was passed. None means "whatever the stages
-    # say", so an unpassed flag cannot overrule a loaded config. Applied to
-    # `config['stages']` so the saved config records what actually ran; the
-    # corollary is that reloading it keeps archiving off until --archive.
+    # None means the flag wasn't given, so a loaded config wins. Written into
+    # the config so it records what ran; reloading it keeps archiving off until
+    # --archive.
     if archive is not None:
         config['stages']['archive'] = {**config['stages']['archive'],
                                        'enabled': archive}
@@ -267,10 +240,9 @@ def queue_pipeline(pipeline_name, spec, group_title, item_title,
     run_spec = config['stages']['spec']['enabled']
     run_archive = config['stages']['archive']['enabled']
 
-    # An archive transfer of a dataset that was never published would ask Globus
-    # for a path that does not exist. main() refuses the two flags together and
-    # applies the implication, so reaching here means a batch file asking for
-    # both -- name it rather than dropping a stage the file asked for.
+    # An unpublished dataset has nothing to archive. main() handles the flags,
+    # so only a batch file asking for both gets here; say so rather than drop a
+    # stage.
     publishing = pipeline_spectral.publishes(
         config['stages']['spec']['flags'])
     if run_spec and run_archive and not publishing:
@@ -282,12 +254,8 @@ def queue_pipeline(pipeline_name, spec, group_title, item_title,
         if not dry_run:
             sys.exit(1)
 
-    # The spectral stage is the whole point of this pipeline, so unlike the uber
-    # submitter -- where a disabled stage means "reuse an existing dataset that
-    # a later stage consumes" -- there is nothing to reuse it for. Staging would
-    # copy a dataset to the cluster that no job reads, and the archive transfer
-    # depends on the spectral job, so it would be skipped. Only a hand-edited
-    # batch file can get here; say so rather than queueing a no-op pipeline.
+    # This stage is the whole pipeline, so disabling it leaves nothing to do.
+    # Only a hand-edited batch file can get here.
     if not run_spec:
         print_fmt(HTML('<ansired>ERROR: Spectral stage disabled, but it is the '
                        'only stage of this pipeline that produces a dataset; '
@@ -295,19 +263,14 @@ def queue_pipeline(pipeline_name, spec, group_title, item_title,
         if not dry_run:
             sys.exit(1)
 
-    # Published dataset path, relative to the data root -- see
-    # common.processed_rel_dir(). This stage always runs (a disabled `spec` was
-    # refused above), so there is no existing dataset to reuse and none of the
-    # uber submitter's legacy-path handling applies here.
+    # Relative to the data root; see common.processed_rel_dir(). This stage
+    # always runs, so there is never an existing dataset to reuse.
     spec_out_path = (processed_rel_dir(object_name, PROCESSED_TYPE_SPEC) /
                      f'{pipeline_name}_spec_{ts}')
 
-    # Resolve the stage container up front (newest version-sorted match) so a
-    # missing or misnamed .sif fails here, interactively on the login node,
-    # instead of once the job reaches the front of the queue. It is passed
-    # explicitly to the stage job so the run pins one image even if a newer
-    # container lands mid-run. A dry run resolves it too -- that's the preflight
-    # check worth having -- but reports a miss instead of exiting.
+    # Resolved now so a missing container fails at submission, and passed to the
+    # jobs so a newer one can't be picked up mid-run. A dry run reports a miss
+    # instead of exiting.
     spec_an_c = None
     if run_spec:
         spec_an_c = uber._resolve_stage_container(
@@ -372,11 +335,8 @@ def queue_pipeline(pipeline_name, spec, group_title, item_title,
                            '--record-pipeline to record it anyway.'
                            '</ansiyellow>'))
 
-    # Record the submitted pipeline + its one process in hercdb. Off by default
-    # under --dry-run (see main()), but callers can opt in to verify the write
-    # path before a real submission, in which case the placeholder slurm id
-    # printed above is what gets recorded. The output path is data-root-relative,
-    # matching the config; the raw input path stays exactly as hercdb recorded it.
+    # Off by default for a dry run. The output path is relative to the data
+    # root; the raw input path must stay exactly as hercdb recorded it.
     if record:
         stages_to_record = []
         if run_spec:
@@ -612,13 +572,9 @@ def main():
         submit()
         return
 
-    # Unattended, every way out of a submission has to end in this one summary
-    # line and a deliberate exit code. Whatever went wrong, part of the batch may
-    # already be in the scheduler, so neither sbatch's own exit status (it exits
-    # the process with whatever the sbatch command returned, which could be the 2
-    # that means "nothing was submitted, retry verbatim" here) nor a traceback's
-    # exit 1 can be left to decide what the caller sees. run_batch()'s finally
-    # block has already printed and saved the ids of whatever did queue.
+    # Unattended, every outcome must end in a summary line and a deliberate exit
+    # code. Part of the batch may be queued, and sbatch's own 2 would read as
+    # "nothing submitted, retry".
     try:
         submit()
     except SystemExit:
@@ -638,13 +594,9 @@ if __name__ == '__main__':
     except (KeyboardInterrupt, EOFError) as e:
         print()
         if uber.headless():
-            # With no terminal, none of this is an operator saying stop: it is a
-            # prompt (or a login flow inside a dependency, as the Globus
-            # command-line one does) reading a stdin that isn't there. Exiting 0
-            # would report a clean run to a wrapper whose batch may be
-            # half-submitted; 1 tells it to reconcile, which is the safe answer
-            # either way given there is no duplicate protection on a retry. See
-            # uber.headless() -- this holds with or without --non-interactive.
+            # With no terminal this is a prompt reading a missing stdin, not an
+            # operator stopping. Exit 1 so the caller checks for a
+            # half-submitted batch.
             print_fmt(HTML(
                 f'<ansired>ERROR: interrupted ({type(e).__name__}); a prompt or '
                 f'a login tried to read stdin, and there is no terminal to read '

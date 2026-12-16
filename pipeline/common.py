@@ -17,11 +17,10 @@ from educelab.hpc.apptainer import application, find_container
 from educelab.hpc.local import run as local_run
 from educelab.hpc.perf import timedelta_str
 from educelab.hpc.semver import get_version
+from natsort import natsorted
 
-# The per-cluster roots, accounts, partitions, gres and modules all live on a
-# `ClusterProfile` value (see cluster.py); `Layout` below is this pipeline's
-# directory convention over one. The educelab-hpc helpers (module, run, sbatch,
-# etc.) are imported directly from `educelab.hpc` by the scripts that use them.
+# Per-cluster settings live on `ClusterProfile`; `Layout` below adds this
+# pipeline's directory convention. Scripts import educelab-hpc helpers directly.
 from cluster import ClusterProfile
 # One constant, for the raw-dataset pre-flight below. `metadata` imports nothing
 # from here (it is stdlib-only), so this direction stays acyclic.
@@ -33,10 +32,8 @@ UBER_JOB_ID = os.environ.get('UBER_JOB_ID', None)
 
 REL_PROCESSED_DIR = Path('Processed')
 
-# The per-type component of a published dataset's path. A pipeline publishes to
-# `Processed/<OBJECT>/<TYPE>/<dataset>` -- see `processed_rel_dir()` -- and these
-# are the TYPE part. The OBJECT part is the P.Herc. number, which only the
-# submitter knows, so the composed path is built there rather than here.
+# The TYPE in `Processed/<OBJECT>/<TYPE>/<dataset>`. OBJECT is the P.Herc.
+# number, which only the submitter knows; see `processed_rel_dir()`.
 PROCESSED_TYPE_PGS = 'PGS'
 PROCESSED_TYPE_SPEC = 'Spectral'
 PROCESSED_TYPE_REG = 'Registration'
@@ -142,11 +139,28 @@ def dataset_is_usable(ds) -> bool:
     return dataset_status(ds) == 'ok'
 
 
-# What `pipeline_spectral.py` needs to find *inside* a raw spectral dataset: it
-# reads Flattened/ for the normalize pass, globs the IR wavelengths out of it for
-# the four enhancement passes, and copies the RGB composite out of Processed/.
-# Named here rather than spelled inline so the pre-flight below and the stage
-# script cannot drift apart about which directories those are.
+# The '_YYYYMMDD_HHMMSS' every submitter ends a dataset directory name with.
+_DATASET_TIMESTAMP = re.compile(r'_(\d{8}_\d{6})$')
+
+
+def newest_first(datasets) -> list:
+    """Dataset records ordered newest first.
+
+    By the timestamp that ends each directory name, then by path. The path alone
+    is not the chronology: a tray renamed in hercdb gets new datasets under a new
+    name, and 'PHerc0176Cr10_..._20260927' would outrank 'PHerc0176Cr03_..._20261214'.
+    Natsorted, so an untimestamped '_9' still sorts below '_10'.
+    """
+    def key(ds):
+        path = ds.get('path') or ''
+        m = _DATASET_TIMESTAMP.search(path)
+        return (m.group(1) if m else '', path)
+
+    return natsorted(datasets or [], key=key, reverse=True)
+
+
+# What `pipeline_spectral.py` reads inside a raw spectral dataset. Named here so
+# the pre-flight below and the stage script can't disagree.
 REL_SPEC_FLATTENED_DIR = Path('Flattened')
 REL_SPEC_RGB_DIR = Path('Processed')
 SPEC_RGB_GLOB = '*_PSC.tif'
@@ -202,13 +216,9 @@ def spectral_input_problem(dataset_dir, ir_globs) -> Optional[str]:
     if next(iter(rgb_dir.glob(SPEC_RGB_GLOB)), None) is None:
         return f'no {SPEC_RGB_GLOB} RGB composite in {rgb_dir}'
 
-    # The stage script records its parent in the output's metadata, and
-    # `metadata.read_parent_metadata()` *raises* when this is absent rather than
-    # degrading -- one line after the working directory is created, so without
-    # this the failure is an unhandled traceback plus a stray working dir. A raw
-    # daily missing it was probably never registered by the acquisition-side
-    # tooling (datasets/gen_spectral_metadata.py), which is a data-repair job
-    # rather than a pipeline bug, so say so plainly.
+    # The stage script raises without this file, just after creating its working
+    # directory. A raw daily missing it needs data repair: it was probably never
+    # registered by datasets/gen_spectral_metadata.py.
     if not (dataset_dir / METADATA_FILENAME).is_file():
         return f'no {METADATA_FILENAME} in {dataset_dir}'
 
@@ -246,10 +256,8 @@ def pgs_input_problem(dataset_dir, raw_globs) -> Optional[str]:
     """
     dataset_dir = Path(dataset_dir)
 
-    # Checked separately from the metadata file below so the commonest
-    # unattended case -- a staging transfer that never ran -- says exactly that,
-    # rather than blaming a missing metadata.json inside a directory that is not
-    # there to hold one.
+    # Checked before the metadata file so a staging transfer that never ran is
+    # reported as that, not as a missing metadata.json.
     if not dataset_dir.is_dir():
         return f'no such dataset directory: {dataset_dir}'
 
@@ -271,12 +279,8 @@ class UberStage(NamedTuple):
     dataset: bool   # produces a dataset, so it has a `<key>_out_path`
 
 
-# The stage roster, in dependency order. One ordered table rather than a set of
-# parallel tuples: the resubmit editor used to zip a separate labels tuple
-# against `cfg['stages']`, so the labels were right only while a dict's
-# insertion order matched a tuple defined in another module, and it named the
-# dataset-bearing stages a third time as a hardcoded index range (`2, 5`).
-# Adding or reordering a stage is now one edit here.
+# The stage roster, in dependency order. Add or reorder stages here only; the
+# resubmit editor reads its labels and dataset-bearing stages from it.
 UBER_STAGES = (
     UberStage('staging', 'Staging', required=True, dataset=False),
     UberStage('pgs', 'PGS', required=False, dataset=True),
@@ -293,15 +297,9 @@ def default_stages(keys=UBER_STAGE_KEYS):
     return {k: {'enabled': True, 'flags': []} for k in keys}
 
 
-# SLURM sizing for the non-recon stage jobs, keyed by the stage's job-name
-# suffix. Stated once so the two submitters cannot ask for different resources
-# for the same stage -- the spectral job is queued by both, and a wall-time bump
-# applied to one copy only is invisible until the other submitter's job is the
-# one that gets killed. The recon chain is sized the same way, per stage, in
-# pipeline_recon.RECON_STAGES, which the submitter imports rather than restates.
-#
-# `cpus` absent means no --cpus-per-task: the two transfer stages are Globus
-# waits, not compute.
+# SLURM sizing for the non-recon stages, keyed by job-name suffix and shared by
+# every submitter. No `cpus` means no --cpus-per-task. Recon is sized in
+# pipeline_recon.RECON_STAGES.
 STAGE_RESOURCES = {
     'stage': {'time': '00:20:00'},
     'spec': {'time': '00:10:00', 'cpus': 16},
@@ -329,15 +327,8 @@ def processed_rel_dir(object_name: str, type_name: str) -> Path:
     return REL_PROCESSED_DIR / object_name / type_name
 
 
-# TEMPORARY: Raw datasets live under Dailies/ on both the archive and the
-# cluster, but hercdb records their paths relative to that root rather than to
-# the data root, so the staging transfer asked Globus for a path that exists on
-# neither endpoint. The two raw types have different roots: PGS dailies sit
-# directly in Dailies/, spectral ones a level down in Dailies/Spectral/. Put the
-# missing root back on when building filesystem/transfer paths. Remove these
-# (and the raw_dataset_path() calls) once hercdb returns paths relative to the
-# data root -- the shim is idempotent, so a fixed database keeps working in the
-# meantime.
+# TEMPORARY: hercdb used to record raw paths without these roots. It now returns
+# them complete, so raw_dataset_path() can go; see issue #7.
 REL_RAW_DIR_PGS = Path('Dailies')
 REL_RAW_DIR_SPEC = Path('Dailies/Spectral')
 
@@ -361,37 +352,9 @@ def raw_dataset_path(path, rel_raw_dir: Path) -> Path:
     return rel_raw_dir / p
 
 
-# Minimum container versions, keyed by the same prefix `resolve_container`
-# matches on and expressed as an educelab-hpc version requirement. A container
-# older than this cannot run the pipeline at all, so it is refused where it is
-# resolved rather than left to fail inside a queued job.
-#
-# `pgs-recon` 2.0 is what the staged recon chain is written against: `--from` /
-# `--to` do not exist before it, and its manifest is `pgs-recon.json` -- a 1.x
-# container would write `metadata.json` over the dataset record instead. 2.0.0
-# itself has not landed, so the pin names a prerelease and has to be spelled as
-# one: semver sorts every prerelease *below* the release, so a plain `>=2.0.0`
-# would refuse every image that exists. Prerelease ordering is numeric, so this
-# admits `alpha.10`, `-beta`, `-rc1` and the eventual release alike, and still
-# refuses 1.x including `1.8.0-alpha.1`.
-#
-# The floor is alpha.10 because each alpha from .3 on added something this
-# pipeline now states unconditionally -- `pgs-retexture --capture`,
-# `--filter-cc-area`, the `decimate` stage, `--drop-below-ground`,
-# `--mvs-coarsen`, `--mvs-decimate`/`--decimate-ratio` -- and alpha.9 is
-# excluded on top of that: it is the last build carrying `pgs-calibrate`,
-# which a registration run silently falls back to instead of failing.
-# DECISIONS.md ("Container version pins") has the table of which alpha added
-# what and how each older one fails; the expensive ones fail an hour into
-# `finish`, which is what these pins move onto the login node.
-#
-# `registration-toolkit` is pinned for `rt_reorder_texture --orientation
-# canonical` (2.0.0-alpha.3), which `finish` passes unconditionally. Without it
-# reorder derives its sampling frame from an OBB whose axis signs follow no
-# convention, so the flattened texture's orientation is unrelated to the one
-# `pgs-sfm-orient` just established -- mirrored, on our scans.
-#
-# `preppy` is pinned at 1.2.2, the minimum the webify pipeline requires.
+# Oldest container each pipeline can run with, refused at submission. Plain
+# `>=2.0.0` would reject every prerelease. DECISIONS.md ("Container version
+# pins") says how older ones fail, some of them silently.
 CONTAINER_MIN_VERSIONS = {'pgs-recon': '>=2.0.0-alpha.10',
                           'registration-toolkit': '>=2.0.0-alpha.3',
                           'preppy': '>=1.2.2'}
@@ -605,10 +568,8 @@ def _run_measured(cmd: Sequence[str]) -> Tuple[int, Optional[int]]:
     return code, _rusage_peak_kb(usage)
 
 
-# The binary whose CUDA linkage stands in for "did this image get a GPU". The
-# OpenMVS densifier is the first CUDA consumer in the recon chain and ships in
-# every pgs-recon image, CPU-only builds included -- which is exactly the point:
-# a CPU-only build has the binary and simply does not link a CUDA runtime.
+# Its CUDA linkage stands in for "did this image get a GPU". Every pgs-recon
+# image has this binary, but a CPU-only build doesn't link a CUDA runtime.
 GPU_PROBE_BINARY = 'DensifyPointCloud'
 
 # libcudart (the runtime a CUDA build links) and libcuda (the driver stub
@@ -695,11 +656,9 @@ def log_gpu_context(container, overlay, logger) -> None:
     Diagnostics only: a probe that cannot run, times out or throws leaves the line
     unlogged rather than taking the job with it.
     """
-    # The device line is tagged rather than positional. apptainer writes its own
-    # warnings to the stderr this captures ("WARNING: Could not find any nv
-    # files...", which is itself a symptom worth keeping), and reading the first
-    # non-empty line would report one of those as the GPU's name. `ldd` needs no
-    # such guard: a warning cannot match a CUDA soname.
+    # Tagged rather than positional, because apptainer writes warnings to the
+    # same stream and the first line could be one of those instead of the GPU's
+    # name.
     try:
         _code, out = container_exec(
             'nvidia-smi --query-gpu=name,driver_version --format=csv,noheader'

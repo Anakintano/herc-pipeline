@@ -180,9 +180,7 @@ def load_profile(name: Optional[str] = None) -> ClusterProfile:
         configs_dir=_project_subdir(profile, 'configs_dir', project_dir,
                                     'herc-configs'),
         # Where `<container-stem>.overlay` files live (see
-        # `common.resolve_overlay`). Unset keeps the historical default of the
-        # job's working directory -- `Path()` rather than a project subdir, so
-        # an existing deployment, which has no such key, behaves as before.
+        # `common.resolve_overlay`). Unset means the job's working directory.
         overlay_dir=(_expand(profile['overlay_dir'])
                      if profile.get('overlay_dir') else Path()),
         cluster_endpoint=profile.get('cluster_endpoint',

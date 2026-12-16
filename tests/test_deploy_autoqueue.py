@@ -119,6 +119,62 @@ def test_an_object_id_live_for_another_artifact_waits_for_its_retraction():
     assert 'another artifact' in plan.skipped[0][1]
 
 
+def swapped_trays():
+    """Two trays whose hercdb labels were swapped, each rebuilt under its
+    corrected name: a1's old object is a2's new id and vice versa."""
+    rows, owner = catalog(want('a1', 'PHerc0001Cr10', '20261201_000000'),
+                          want('a2', 'PHerc0001Cr03', '20261201_000000'))
+    owner[web_path('PHerc0001Cr03')] = 'a1'
+    owner[web_path('PHerc0001Cr10')] = 'a2'
+    state = {'PHerc0001Cr03': deployed('PHerc0001Cr03', uuid='a1'),
+             'PHerc0001Cr10': deployed('PHerc0001Cr10', uuid='a2')}
+    return rows, owner, state
+
+
+def test_two_artifacts_trading_object_ids_publish_together():
+    """Each overwrites the other's old object, so nothing is retracted."""
+    plan = daq.reconcile(*swapped_trays())
+    assert plan.skipped == []
+    assert sorted((r['uuid'], r['object_id'], r['with'])
+                  for r in [{**r, 'with': tuple(r['with'])}
+                            for r in plan.publish]) == [
+        ('a1', 'PHerc0001Cr10', ('a2',)), ('a2', 'PHerc0001Cr03', ('a1',))]
+    assert plan.retractions() == []
+
+
+def test_a_handover_waits_while_the_holder_cannot_move():
+    """a1's move is skipped, so a2 cannot have a1's id this tick."""
+    rows, owner, state = swapped_trays()
+    rows['a2'] = want('a2', 'PHerc0001Cr03', '20261201_000000')
+    rows['a3'] = want('a3', 'PHerc0001Cr10', '20261202_000000')
+    owner[rows['a3']['path']] = 'a3'
+    plan = daq.reconcile(rows, owner, state)
+    assert plan.publish == []
+    reasons = {r['uuid']: why for r, why in plan.skipped}
+    assert 'another artifact' in reasons['a2']
+    assert 'claimed by 2' in reasons['a1']
+
+
+def test_a_handover_into_a_freed_id_retracts_only_what_nobody_takes():
+    """a1 moves to a new id and a2 takes a1's old one; a2's own old id goes."""
+    rows, owner = catalog(want('a1', 'PHerc0001Cr10', '20261201_000000'),
+                          want('a2', 'PHerc0001Cr03', '20261201_000000'))
+    owner[web_path('PHerc0001Cr03')] = 'a1'
+    owner[web_path('PHerc0001Cr03_old')] = 'a2'
+    state = {'PHerc0001Cr03': deployed('PHerc0001Cr03', uuid='a1'),
+             'PHerc0001Cr03_old': deployed('PHerc0001Cr03_old', uuid='a2')}
+    plan = daq.reconcile(rows, owner, state)
+    assert plan.skipped == []
+    assert {r['uuid']: r['replaces'] for r in plan.publish} == {
+        'a1': [], 'a2': ['PHerc0001Cr03_old']}
+
+
+def test_half_a_handover_is_not_published():
+    plan = daq.reconcile(*swapped_trays())
+    assert daq.whole(plan.publish[:1]) == []
+    assert len(daq.whole(plan.publish)) == 2
+
+
 # --------------------------------------------------------------------------
 # hold
 # --------------------------------------------------------------------------
@@ -188,24 +244,57 @@ class FakeBackend:
         return self.datasets.get(uuid, [])
 
 
-def ds(path, complete='True'):
-    return {'path': path, 'type': 'WebProcessed', 'complete': complete}
+def ds(path, complete='True', released=True):
+    return {'path': path, 'type': 'WebProcessed', 'complete': complete,
+            'released': released}
 
 
 def test_wanted_takes_the_newest_usable_dataset_and_names_its_object():
     old, new, broken = (web_path('PHerc0001Cr01', ts) for ts in
                         ('20260901_000000', '20260902_000000',
                          '20260903_000000'))
-    rows, owner = daq.wanted(FakeBackend(
+    rows, owner, _ = daq.wanted(FakeBackend(
         {'a1': [ds(old), ds(new), ds(broken, complete='False')]}))
     assert rows == {'a1': want('a1', 'PHerc0001Cr01', '20260902_000000')}
     assert owner == {old: 'a1', new: 'a1', broken: 'a1'}
 
 
 def test_wanted_skips_an_artifact_with_no_usable_dataset():
-    rows, _ = daq.wanted(FakeBackend(
+    rows, _, _ = daq.wanted(FakeBackend(
         {'a1': [ds(web_path('PHerc0001Cr01'), complete='False')]}))
     assert rows == {}
+
+
+def test_wanted_takes_only_released_datasets_but_owns_them_all():
+    old, new, hidden = (web_path('PHerc0001Cr01'),
+                        web_path('PHerc0001Cr01', '20260902_000000'),
+                        web_path('PHerc0002Cr01'))
+    rows, owner, _ = daq.wanted(FakeBackend(
+        {'a1': [ds(old), ds(new, released=False)],
+         'a2': [ds(hidden, released=False)]}))
+    assert rows == {'a1': want('a1', 'PHerc0001Cr01')}
+    assert owner == {old: 'a1', new: 'a1', hidden: 'a2'}
+
+
+def test_wanted_never_falls_back_to_a_dataset_built_under_another_label():
+    """a1 was relabelled Cr03 -> Cr10; its old dataset names what is now a2."""
+    theirs = web_path('PHerc0001Cr03', '20260903_000000')
+    rows, owner, _ = daq.wanted(FakeBackend(
+        {'a1': [ds(web_path('PHerc0001Cr03')),
+                ds(web_path('PHerc0001Cr10', '20260902_000000'),
+                   released=False)],
+         'a2': [ds(theirs)]}))
+    assert rows == {'a2': want('a2', 'PHerc0001Cr03', '20260903_000000')}
+    state = {'PHerc0001Cr10': deployed('PHerc0001Cr10', '20260902_000000')}
+    plan = daq.reconcile(rows, owner, state)
+    assert [r['path'] for r in plan.publish] == [theirs]
+    assert plan.retract == ['PHerc0001Cr10'] and plan.skipped == []
+
+
+def test_a_dataset_with_no_released_flag_is_not_public():
+    record = ds(web_path('PHerc0001Cr01'))
+    del record['released']
+    assert daq.wanted(FakeBackend({'a1': [record]}))[0] == {}
 
 
 # --------------------------------------------------------------------------
@@ -347,6 +436,101 @@ def test_an_empty_work_list_over_a_live_catalog_is_refused(tick):
     with pytest.raises(SystemExit):
         tick({}, state={'PHerc0001Cr01': deployed('PHerc0001Cr01')})
     assert tick.ledger()[-1]['disposition'] == 'tick-skipped'
+
+
+def test_a_tick_retracts_a_live_dataset_that_is_no_longer_released(tick):
+    oids = [f'PHerc{i:04d}Cr01' for i in range(1, 7)]
+    fake = tick({oid: [ds(web_path(oid), released=oid != oids[0])]
+                 for oid in oids},
+                state={oid: deployed(oid) for oid in oids})
+    assert len(fake.calls) == 1
+    assert f'--retract={oids[0]}' in fake.calls[0]
+    queued = [r for r in tick.ledger() if r['disposition'] == 'queued'][0]
+    assert (queued['publish'], queued['retract']) == ([], [oids[0]])
+
+
+def test_unreleasing_the_whole_catalog_is_held_for_a_person(tick):
+    path = web_path('PHerc0001Cr01')
+    fake = tick({'a1': [ds(path, released=False)]},
+                state={'PHerc0001Cr01': deployed('PHerc0001Cr01')})
+    assert fake.calls == []
+    held = (tick.layout.shared_dir / daq.HELD_NAME).read_text()
+    assert held.endswith('\nPHerc0001Cr01\n')
+
+
+OLD, NEW = '20260901_000000', '20260902_000000'
+
+
+def others(n=9):
+    """Settled artifacts, so one retraction is a small share of the catalog."""
+    oids = [f'PHerc{i:04d}Cr01' for i in range(2, n + 2)]
+    return ({oid: [ds(web_path(oid))] for oid in oids},
+            {oid: deployed(oid) for oid in oids})
+
+
+def test_an_unreleased_object_comes_down_when_its_replacement_is_parked(tick):
+    oid = 'PHerc0001Cr01'
+    datasets, state = others()
+    datasets['a1'] = [ds(web_path(oid, OLD)),
+                      ds(web_path(oid, NEW), released=False)]
+    state[oid] = deployed(oid, NEW)
+    for _ in range(daq.DEFAULT_RETRY_CAP + 1):
+        tick(datasets, state=state)
+    queued = [(r['publish'], r['retract']) for r in tick.ledger()
+              if r['disposition'] == 'queued']
+    assert queued == [([web_path(oid, OLD)], [])] * daq.DEFAULT_RETRY_CAP + [
+        ([], [oid])]
+
+
+def test_an_unreleased_object_comes_down_when_its_replacement_is_skipped(tick):
+    """Both artifacts' datasets name one object id, so neither can go out."""
+    oid = 'PHerc0001Cr01'
+    datasets, state = others()
+    datasets['a1'] = [ds(web_path(oid, OLD)),
+                      ds(web_path(oid, NEW), released=False)]
+    datasets['b1'] = [ds(web_path(oid, '20260801_000000'))]
+    state[oid] = deployed(oid, NEW)
+    tick(datasets, state=state)
+    queued = [r for r in tick.ledger() if r['disposition'] == 'queued'][0]
+    assert (queued['publish'], queued['retract']) == ([], [oid])
+
+
+def test_a_dataset_parked_again_after_going_live_is_named_again(tick, capsys):
+    path = web_path('PHerc0001Cr01')
+    datasets = {'a1': [ds(path)]}
+    for _ in range(2):
+        for _ in range(daq.DEFAULT_RETRY_CAP + 1):
+            tick(datasets, state={})
+        assert f'parked {path}' in capsys.readouterr().out
+        tick(datasets, state={'PHerc0001Cr01': deployed('PHerc0001Cr01')})
+    assert sum(r['disposition'] == 'retry-capped' for r in tick.ledger()) == 2
+
+
+def test_many_stranded_objects_are_held_like_any_mass_retraction(tick):
+    datasets, state = others(100)
+    oids = [f'PHerc{i:04d}Cr01' for i in range(500, 511)]
+    for oid in oids:
+        datasets[oid] = [ds(web_path(oid, OLD)),
+                         ds(web_path(oid, NEW), released=False)]
+        state[oid] = deployed(oid, NEW)
+    fake = tick(datasets, state=state, argv=['--limit', '0'])
+    assert fake.calls == []
+    held = (tick.layout.shared_dir / daq.HELD_NAME).read_text()
+    assert all(oid in held for oid in oids)
+
+
+def test_going_live_clears_a_datasets_attempts(tick):
+    """Switching the released dataset back and forth never parks either."""
+    oid = 'PHerc0001Cr01'
+    state = {}
+    for i in range(2 * daq.DEFAULT_RETRY_CAP + 2):
+        ts = OLD if i % 2 else NEW
+        tick({'a1': [ds(web_path(oid, OLD)),
+                     ds(web_path(oid, NEW), released=ts == NEW)]}, state=state)
+        queued = [r for r in tick.ledger() if r['disposition'] == 'queued']
+        assert len(queued) == i + 1
+        assert queued[-1]['publish'] == [web_path(oid, ts)]
+        state = {oid: deployed(oid, ts)}
 
 
 def test_a_mass_retraction_is_held_and_written_down(tick):

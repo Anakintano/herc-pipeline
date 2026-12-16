@@ -61,25 +61,19 @@ from submit_uber_pipeline import (PGS_PROCESSED, REGISTRATION_PROCESSED,
                                   prompt_names, prompt_save_configs,
                                   record_name, run_batch, select_dataset)
 
-# Stages this pipeline knows about, in dependency order. `webify` is the only one
-# that produces a dataset; see queue_pipeline() for why it can't be disabled. It
-# is spelled the way common.STAGE_RESOURCES and the job name spell it; the uber
-# config calls the same stage `prep`, which matters only to a config this
-# submitter refuses anyway.
+# Stages in dependency order. `webify` is the only one that makes a dataset, so
+# it can't be disabled. The uber config calls it `prep`.
 STAGE_KEYS = ('staging', 'webify', 'archive')
 
-# The three datasets this pipeline builds from: the config key each is carried
-# under, the hercdb type its picker asks for, and the label it is reported under.
-# One table because every pass over them -- selecting, validating, staging,
-# recording -- has to agree on all three.
+# Each input's config key, hercdb type and display label. One table, so
+# selecting, checking, staging and recording agree.
 _INPUTS = (('pgs', PGS_PROCESSED, 'PGS'),
            ('spec', SPECTRAL_PROCESSED, 'Spectral'),
            ('reg', REGISTRATION_PROCESSED, 'Registration'))
 
-# Keys carried over from a saved batch file into a new submission; see the twin
-# in submit_registration_pipeline.py. uber_job_id, dry_run and cpu_partition are
-# dropped (the id must be new, the other two come from the command line), and so
-# is `prep_out_path`: the stage that would reuse it can never be disabled here.
+# Keys kept when a saved batch file is reloaded; see
+# submit_registration_pipeline.py. `prep_out_path` is dropped because its stage
+# always runs.
 _CFG_REQUIRED_KEYS = ('pipeline_name', 'pgs', 'spec', 'reg', 'group_title',
                       'item_title')
 _CFG_OPTIONAL_KEYS = ('artifact_uuid', 'object_name', 'stages')
@@ -251,11 +245,9 @@ def configure_pipeline(tray):
 
     pname, group_title, item_title = prompt_names(tray)
 
-    # group_title/item_title are passed to pipeline_webify.py, which stamps them
-    # into the object manifest as the viewer's title and inventory line -- so
-    # unlike the registration submitter, what is typed here is published.
-    # object_name is not prompted for, in any submitter: it decides where the
-    # data lands, so it comes from the structured tray record.
+    # These titles are published: they become the viewer's title and inventory
+    # line. object_name is never prompted for, since it decides where data
+    # lands.
     return {'pipeline_name': pname, 'object_name': object_name(tray),
             **datasets, 'group_title': group_title,
             'item_title': item_title, 'artifact_uuid': tray['uuid']}
@@ -315,11 +307,9 @@ def queue_pipeline(pipeline_name, pgs, spec, reg, group_title, item_title,
     print(title_line)
     print('-' * len(title_line))
 
-    # The input datasets, exactly as hercdb recorded them. Read verbatim and NOT
-    # through common.raw_dataset_path(): these are published datasets, already
-    # relative to the data root, which is also what makes one string address them
-    # on the cluster, on the archive, in a transfer item and in hercdb.
-    # _processed_problem() is what makes that safe to assume.
+    # Used exactly as hercdb recorded them. Published paths are already relative
+    # to the data root, so they skip raw_dataset_path(); _processed_problem()
+    # checks that.
     pgs_path = Path(pgs['path'])
     spec_path = Path(spec['path'])
     reg_path = Path(reg['path'])
@@ -338,18 +328,15 @@ def queue_pipeline(pipeline_name, pgs, spec, reg, group_title, item_title,
         'uber_job_id': uber_job_id,
         'artifact_uuid': artifact_uuid,
     }
-    # Project whatever we were handed onto the stages this pipeline actually has.
-    # A stage missing from the incoming dict defaults to enabled, the same as
-    # when no stages are given at all, so a hand-written config naming only the
-    # stage it wants to change can't KeyError on the ones it left out.
+    # Keep only the stages this pipeline has, so the saved config doesn't list
+    # stages that never ran. A stage missing from the input defaults to enabled.
     given = kwargs.get('stages') or {}
     config['stages'] = {k: given.get(k, {'enabled': True, 'flags': []})
                         for k in STAGE_KEYS}
 
-    # --archive/--no-archive, when it was passed. None means "whatever the stages
-    # say", so an unpassed flag cannot overrule a loaded config. Applied to
-    # `config['stages']` so the saved config records what actually ran; the
-    # corollary is that reloading it keeps archiving off until --archive.
+    # None means the flag wasn't given, so a loaded config wins. Written into
+    # the config so it records what ran; reloading it keeps archiving off until
+    # --archive.
     if archive is not None:
         config['stages']['archive'] = {**config['stages']['archive'],
                                        'enabled': archive}
@@ -367,10 +354,9 @@ def queue_pipeline(pipeline_name, pgs, spec, reg, group_title, item_title,
     run_webify = config['stages']['webify']['enabled']
     run_archive = config['stages']['archive']['enabled']
 
-    # An archive transfer of a dataset that was never published would ask Globus
-    # for a path that does not exist. main() refuses the two flags together and
-    # applies the implication, so reaching here means a batch file asking for
-    # both -- name it rather than dropping a stage the file asked for.
+    # An unpublished dataset has nothing to archive. main() handles the flags,
+    # so only a batch file asking for both gets here; say so rather than drop a
+    # stage.
     publishing = pipeline_webify.publishes(
         config['stages']['webify']['flags'])
     if run_webify and run_archive and not publishing:
@@ -382,10 +368,8 @@ def queue_pipeline(pipeline_name, pgs, spec, reg, group_title, item_title,
         if not dry_run:
             sys.exit(1)
 
-    # The web prep stage is the whole point of this pipeline, so unlike the uber
-    # submitter -- where a disabled stage means "reuse an existing dataset that a
-    # later stage consumes" -- there is nothing to reuse it for. Only a
-    # hand-edited batch file can get here; say so rather than queueing a no-op.
+    # This stage is the whole pipeline, so disabling it leaves nothing to do.
+    # Only a hand-edited batch file can get here.
     if not run_webify:
         print_fmt(HTML('<ansired>ERROR: Web prep stage disabled, but it is the '
                        'only stage of this pipeline that produces a dataset; '
@@ -399,11 +383,8 @@ def queue_pipeline(pipeline_name, pgs, spec, reg, group_title, item_title,
     prep_out_path = (processed_rel_dir(object_name, PROCESSED_TYPE_WEB) /
                      f'{pipeline_name}_webify_{ts}')
 
-    # Resolve the stage container up front (newest version-sorted match) so a
-    # missing or misnamed .sif fails here, interactively on the login node,
-    # instead of once the job reaches the front of the queue. It is passed
-    # explicitly to the stage job so the run pins one image even if a newer
-    # container lands mid-run. A dry run resolves it too, but reports a miss
+    # Resolved now so a missing container fails at submission, and passed to the
+    # jobs so a newer one can't be picked up mid-run. A dry run reports a miss
     # instead of exiting.
     prep_c = None
     if run_webify:
@@ -474,15 +455,8 @@ def queue_pipeline(pipeline_name, pgs, spec, reg, group_title, item_title,
                            '--record-pipeline to record it anyway.'
                            '</ansiyellow>'))
 
-    # Record the submitted pipeline + its one process in hercdb. Off by default
-    # under --dry-run (see main()), but callers can opt in to verify the write
-    # path before a real submission.
-    #
-    # One input, the registration dataset, even though the job reads three: a WEB
-    # process takes exactly one input path and matches it as a `Registered` node
-    # (see hercdb's initialize_process), so the PGS and spectral datasets have
-    # nowhere to go and a list naming them first would match nothing. It goes
-    # back exactly as hercdb recorded it, which is what the match is on.
+    # Off by default for a dry run. Only the registration dataset is sent:
+    # hercdb's WEB process takes one input and matches it as `Registered`.
     if record:
         stages_to_record = []
         if run_webify:
@@ -721,12 +695,9 @@ def main():
         submit()
         return
 
-    # Unattended, every way out of a submission has to end in this one summary
-    # line and a deliberate exit code. Whatever went wrong, part of the batch may
-    # already be in the scheduler, so neither sbatch's own exit status nor a
-    # traceback's exit 1 can be left to decide what the caller sees.
-    # run_batch()'s finally block has already printed and saved the ids of
-    # whatever did queue.
+    # Unattended, every outcome must end in a summary line and a deliberate exit
+    # code. Part of the batch may be queued, and sbatch's own 2 would read as
+    # "nothing submitted, retry".
     try:
         submit()
     except SystemExit:
@@ -746,12 +717,9 @@ if __name__ == '__main__':
     except (KeyboardInterrupt, EOFError) as e:
         print()
         if uber.headless():
-            # With no terminal, none of this is an operator saying stop: it is a
-            # prompt (or a login flow inside a dependency) reading a stdin that
-            # isn't there. Exiting 0 would report a clean run to a wrapper whose
-            # batch may be half-submitted; 1 tells it to reconcile, which is the
-            # safe answer either way given there is no duplicate protection on a
-            # retry. See uber.headless().
+            # With no terminal this is a prompt reading a missing stdin, not an
+            # operator stopping. Exit 1 so the caller checks for a
+            # half-submitted batch.
             print_fmt(HTML(
                 f'<ansired>ERROR: interrupted ({type(e).__name__}); a prompt or '
                 f'a login tried to read stdin, and there is no terminal to read '

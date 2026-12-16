@@ -7,11 +7,17 @@ diffs it against `deployed.json`, and queues one staging transfer plus one
 deploy job that closes the difference. The deploy job stays mechanical and never
 reads hercdb; everything that needs the whole picture happens here.
 
-**Selection is a stand-in.** An artifact's dataset is its newest usable
-`WebProcessed`, the one the interactive submitter's picker would put first
-(`worklist.newest_usable`). The plan is for hercdb to name a curated primary
-dataset per artifact instead; when it does, `wanted()` is the one function to
-replace.
+**Only released datasets are public.** hercdb's `released` flag means ready for
+public consumption, so an unreleased dataset is never published. One already
+live is replaced by its artifact's newest released dataset, or retracted if it
+has none or the replacement isn't going out this tick. An older dataset only
+stands in if it has the newest one's object id: a different id means it was built
+under an earlier label, which may now be another tray's.
+
+**Selection is a stand-in.** An artifact's dataset is its newest usable released
+`WebProcessed` (`worklist.newest_usable`). The plan is for hercdb to name a curated
+primary dataset per artifact instead; when it does, `wanted()` is the one
+function to replace.
 
 **One artifact, one live object.** A replacement dataset usually keeps its
 object id (it comes from the pipeline name) and simply overwrites the old one.
@@ -69,11 +75,17 @@ HEARTBEAT_NAME = 'deploy-autoqueue.heartbeat'
 HELD_NAME = 'deploy-autoqueue.held-retractions'
 
 
-def wanted(backend):
-    """The desired catalog, and which artifact owns each Web dataset path.
+def object_id(ds):
+    """The catalog id webify gave a dataset, from its directory name."""
+    return object_id_from_job_name(PurePosixPath(ds['path']).name)
 
-    Returns `({artifact_uuid: row}, {path: artifact_uuid})`. The path map covers
-    every Web dataset seen, not just the chosen ones, so a deployed record can be
+
+def wanted(backend):
+    """The desired catalog, who owns each Web dataset path, and which of those
+    paths are not released.
+
+    Returns `({artifact_uuid: row}, {path: artifact_uuid}, {path})`. The path map
+    covers every Web dataset seen, released or not, so a deployed record can be
     traced back to its artifact from its `output_path` alone.
 
     Artifacts come from hercdb's pipelines, since a Web dataset only exists as
@@ -82,23 +94,25 @@ def wanted(backend):
     """
     uuids = sorted({pl.get('artifact_uuid') for pl in backend.get_pipelines()
                     or [] if pl.get('artifact_uuid')})
-    rows, owner = {}, {}
+    rows, owner, unreleased = {}, {}, set()
     for uuid in uuids:
         datasets = backend.get_datasets_for_educelabid(
             uuid, pipelines.WEB.output_ds_type) or []
         for ds in datasets:
             if ds.get('path'):
                 owner[ds['path']] = uuid
-        ds = newest_usable(datasets)
-        if ds:
+                if ds.get('released') is not True:
+                    unreleased.add(ds['path'])
+        ds = newest_usable([d for d in datasets
+                            if d.get('path') not in unreleased])
+        if ds and object_id(ds) == object_id(newest_usable(datasets)):
             rows[uuid] = {
                 'uuid': uuid,
                 'path': ds['path'],
-                'object_id': object_id_from_job_name(
-                    PurePosixPath(ds['path']).name),
+                'object_id': object_id(ds),
                 'last_notes': None,
             }
-    return rows, owner
+    return rows, owner, unreleased
 
 
 @dataclass
@@ -120,6 +134,11 @@ def reconcile(rows, owner, state) -> Plan:
     belongs to no artifact in `rows` is retracted. An artifact whose chosen
     dataset isn't the deployed one is published, and any other object it had
     live goes in that row's `replaces`, to be retracted in the same run.
+
+    An artifact may take over an object id live for another artifact only when
+    that one is moving to a new id in the same run, as when two trays' labels
+    were swapped in hercdb and both were rebuilt. Each row's `with` names the
+    artifacts it must be published alongside; see `whole()`.
     """
     live = {}
     plan = Plan()
@@ -132,6 +151,7 @@ def reconcile(rows, owner, state) -> Plan:
     live_owner = {oid: art for art, oids in live.items() for oid in oids}
 
     claims = Counter(row['object_id'] for row in rows.values())
+    pending = {}
     for artifact, row in natsorted(rows.items(), key=lambda kv: kv[1]['path']):
         oid = row['object_id']
         # The job refuses both of these outright, which would sink the batch.
@@ -139,16 +159,70 @@ def reconcile(rows, owner, state) -> Plan:
             plan.skipped.append(
                 (row, f'object id {oid} is claimed by {claims[oid]} artifacts'))
             continue
-        if oid in state and live_owner.get(oid) != artifact:
+        if oid in state and oid not in live_owner:
             plan.skipped.append(
                 (row, f'object id {oid} is deployed for another artifact'))
             continue
-        replaces = [o for o in live.get(artifact, []) if o != oid]
         current = (state.get(oid) or {}).get('output_path') == row['path']
-        if current and not replaces:
+        if current and live.get(artifact) == [oid]:
             continue
-        plan.publish.append({**row, 'replaces': replaces})
+        pending[artifact] = row
+
+    def chain(artifact):
+        """The artifacts whose ids this one's publish displaces, itself first,
+        or None if one of them keeps its id."""
+        seen = [artifact]
+        while True:
+            holder = live_owner.get(pending[seen[-1]]['object_id'], seen[-1])
+            if holder in seen:
+                return seen
+            if holder not in pending:
+                return None
+            seen.append(holder)
+
+    chains = {a: chain(a) for a in pending}
+    group = {}
+    for members in filter(None, chains.values()):
+        merged = set(members).union(*(group.get(a, ()) for a in members))
+        for a in merged:
+            group[a] = merged
+    taken = {row['object_id'] for a, row in pending.items()
+             if chains[a] and live_owner.get(row['object_id'], a) != a}
+
+    for artifact, row in pending.items():
+        oid = row['object_id']
+        if chains[artifact] is None:
+            plan.skipped.append(
+                (row, f'object id {oid} is deployed for another artifact'))
+            continue
+        replaces = [o for o in live.get(artifact, [])
+                    if o != oid and o not in taken]
+        others = sorted(group.get(artifact, {artifact}) - {artifact})
+        plan.publish.append({**row, 'replaces': replaces, 'with': others})
     return plan
+
+
+def whole(rows):
+    """`rows` less any whose handover partners are not all among them.
+
+    Half a handover breaks the deploy: the artifact left behind keeps the
+    object id the other has just overwritten, so `uuids.json` would map its
+    partner's UUID to two objects.
+    """
+    while True:
+        chosen = {r.get('uuid') for r in rows}
+        kept = [r for r in rows if chosen.issuperset(r.get('with') or ())]
+        if len(kept) == len(rows):
+            return kept
+        rows = kept
+
+
+def stranded(state, unreleased, publish, retract):
+    """Live ids with an unreleased dataset that nothing else this tick takes
+    down: their replacement was skipped, parked or left for a later tick."""
+    going = {row['object_id'] for row in publish} | set(retract)
+    return [oid for oid, rec in natsorted(state.items(), key=lambda kv: kv[0])
+            if rec.get('output_path') in unreleased and oid not in going]
 
 
 def hold(plan, n_live):
@@ -162,7 +236,7 @@ def hold(plan, n_live):
     if len(ids) <= DEFAULT_MAX_RETRACT and len(ids) <= HOLD_SHARE * n_live:
         return []
     plan.retract = []
-    plan.publish = [r for r in plan.publish if not r['replaces']]
+    plan.publish = whole([r for r in plan.publish if not r['replaces']])
     return ids
 
 
@@ -182,7 +256,7 @@ def write_held(path, ids, tick, n_live):
 
 def ledger_history(ledger):
     """The uber job ids this dispatcher has queued, and how often it queued
-    each dataset path."""
+    each dataset path since that path was last seen live."""
     ids, attempts = set(), Counter()
     try:
         with ledger.path.open() as f:
@@ -194,6 +268,9 @@ def ledger_history(ledger):
                 if rec.get('disposition') == 'queued':
                     ids.add(rec.get('uber_job_id'))
                     attempts.update(rec.get('publish') or [])
+                elif rec.get('disposition') == 'published':
+                    for path in rec.get('paths') or []:
+                        attempts.pop(path, None)
     except FileNotFoundError:
         pass
     except OSError as e:
@@ -313,11 +390,11 @@ def main(argv=None):
         return
 
     try:
-        rows, owner = wanted(backend)
+        rows, owner, unreleased = wanted(backend)
     except Exception as e:
         skip_tick(ledger, tick, f'could not build the work-list: {e}')
     state = read_state(deploy)
-    if not rows and state:
+    if not owner and state:
         skip_tick(ledger, tick, f'hercdb lists no web datasets but '
                                 f'{len(state)} object(s) are deployed')
 
@@ -325,15 +402,14 @@ def main(argv=None):
     for row, reason in plan.skipped:
         print(f'  skip {row["path"]}: {reason}')
 
+    # A path that went live had no failures worth counting toward the cap.
+    unsettled = {row['path'] for row in plan.publish}
+    landed = sorted({rec.get('output_path') for rec in state.values()}
+                    & set(attempts) - unsettled)
+    if landed:
+        ledger.append(tick=tick, disposition='published', paths=landed)
+
     held = hold(plan, len(state))
-    if held:
-        print(f'WARNING: holding {len(held)} retraction(s) against '
-              f'{len(state)} live object(s); see '
-              f'{layout.shared_dir / HELD_NAME}')
-        ledger.append(tick=tick, disposition='retractions-held', ids=held,
-                      live=len(state))
-    if not args.dry_run:
-        write_held(layout.shared_dir / HELD_NAME, held, tick, len(state))
 
     for row in plan.publish:
         row['attempts'] = attempts[row['path']]
@@ -343,8 +419,30 @@ def main(argv=None):
     selected, excluded = select(plan.publish, limit, args.retry_cap,
                                 set(), {}, retry)
     report_excluded(excluded, ledger, tick)
-    paths = [row['path'] for row in selected]
-    retract = [*plan.retract, *(o for r in selected for o in r['replaces'])]
+    kept = whole(selected)
+    for row in selected:
+        if row not in kept:
+            print(f'  hold {row["path"]}: its handover partners were not '
+                  f'selected this tick')
+
+    chosen = Plan(publish=kept, retract=plan.retract)
+    left = stranded(state, unreleased, kept, [*held, *chosen.retractions()])
+    if held:
+        held += left
+    else:
+        chosen.retract = [*chosen.retract, *left]
+        held = hold(chosen, len(state))
+    if held:
+        print(f'WARNING: holding {len(held)} retraction(s) against '
+              f'{len(state)} live object(s); see '
+              f'{layout.shared_dir / HELD_NAME}')
+        ledger.append(tick=tick, disposition='retractions-held', ids=held,
+                      live=len(state))
+    if not args.dry_run:
+        write_held(layout.shared_dir / HELD_NAME, held, tick, len(state))
+
+    paths = [row['path'] for row in chosen.publish]
+    retract = chosen.retractions()
 
     print(f'Catalog: {len(rows)} wanted, {len(state)} deployed | '
           f'publishing {len(paths)} of {len(plan.publish)}, '

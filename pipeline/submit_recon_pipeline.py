@@ -52,50 +52,29 @@ from submit_uber_pipeline import (PGS_RAW,
                                   prompt_save_configs, record_name, run_batch,
                                   select_dataset)
 
-# Stages this pipeline knows about, in dependency order. `pgs` is the only one
-# that produces a dataset; see queue_pipeline() for why it can't be disabled.
-# It is also the only one that is more than a single job -- see
-# pipeline_recon.RECON_STAGES for the chain it expands into.
+# Stages in dependency order. `pgs` is the only one that makes a dataset, so it
+# can't be disabled, and it expands into pipeline_recon.RECON_STAGES.
 STAGE_KEYS = ('staging', 'pgs', 'archive')
 
-# Keys carried over from a saved batch file into a new submission. REQUIRED is
-# what queue_pipeline() needs to run, OPTIONAL is kept when present so a reloaded
-# batch behaves like the run that produced it. uber_job_id, use_gpu, dry_run and
-# the partitions are deliberately dropped -- the id must be new each submission,
-# the rest come from the current command line.
-#
-# `pgs_out_path` is dropped too: in the uber submitter it names an existing
-# dataset to reuse when the stage is disabled, and here that stage can never be
-# disabled. A saved config still *records* the path its run produced; it just
-# isn't an input. `object_name` is carried over, since it decides where a
-# resubmission publishes.
+# Keys kept when a saved batch file is reloaded. The job id must be new and run
+# options come from the command line. The output path is recorded but never an
+# input, as its stage always runs.
 _CFG_REQUIRED_KEYS = ('pipeline_name', 'pgs', 'group_title', 'item_title')
 _CFG_OPTIONAL_KEYS = ('artifact_uuid', 'object_name', 'stages')
 
-# What an entry must carry to be submitted unattended, on top of loading at all.
-# A superset of _CFG_REQUIRED_KEYS in two ways: every value must actually be
-# there (a key present and blank is a generator bug, and nobody proofreads a
-# generated file), and artifact_uuid is required rather than optional -- without
-# it _record_pipeline() only warns, which unattended means a live pipeline hercdb
-# has never heard of.
-#
-# `pgs` is listed separately because the check differs: it must be the dataset
-# object queue_pipeline() reads a `path` out of, not a bare string.
+# Also required, and non-blank, when unattended. Without artifact_uuid the run
+# would never be recorded in hercdb. The dataset is checked separately, since it
+# must be an object with a `path`.
 _HEADLESS_REQUIRED_KEYS = ('pipeline_name', 'group_title', 'item_title',
                            'artifact_uuid')
 _HEADLESS_DATASET_KEYS = ('pgs',)
 
-# The dataset key that marks an entry as somebody else's config. `pgs` is this
-# submitter's own input, so the uber-config tell is the spectral dataset -- an
-# entry naming one is an uber (or spectral) config, whose spectral stage this
-# submitter drops without a word. See uber.preflight_batch().
+# A spectral dataset marks an entry as an uber or spectral config, whose other
+# stages this submitter would silently drop. See uber.preflight_batch().
 _HEADLESS_FOREIGN_KEYS = ('spec',)
 
-# The containers this pipeline needs, both consumed by the recon chain:
-# pgs-recon for everything pgs-* and registration-toolkit for the texture
-# reordering in `finish`. Resolved in the headless preflight too, so a missing or
-# misnamed .sif is a rejection with nothing queued rather than a chain that dies
-# once it reaches the front of the queue.
+# Containers this pipeline needs. The headless preflight resolves them too, so a
+# missing one is refused before anything is queued.
 _CONTAINERS = ('pgs-recon', 'registration-toolkit')
 
 
@@ -114,13 +93,9 @@ def configure_pipeline(tray):
 
     pname, group_title, item_title = prompt_names(tray)
 
-    # group_title/item_title label the pipeline in this script's output and in
-    # the saved config. Unlike the uber pipeline, where they are passed to
-    # pipeline_webify.py, nothing downstream here consumes them -- they are
-    # still prompted for so a batch reads the same in all three tools' logs.
-    #
-    # object_name is not prompted for, in any submitter: it decides where the
-    # data lands, so it comes from the structured tray record.
+    # The titles only label the run in logs and the saved config. object_name is
+    # never prompted for: it decides where data lands, so it comes from the tray
+    # record.
     return {'pipeline_name': pname, 'object_name': object_name(tray),
             'pgs': pgs, 'group_title': group_title,
             'item_title': item_title, 'artifact_uuid': tray['uuid']}
@@ -267,11 +242,9 @@ def queue_pipeline(pipeline_name, pgs, group_title, item_title,
     if gpu_partition is None:
         gpu_partition = profile.gpu_partition
 
-    # Allocation args for the recon chain's two CUDA jobs: densify and refine.
-    # Both run OpenMVS binaries that a CUDA build of the container links against
-    # libcuda, so they need a node with a driver. The rest of the chain, and both
-    # transfers, are CPU-only, so --no-gpu moves only those two onto the CPU
-    # account and partition rather than the whole reconstruction.
+    # For densify and refine, which need a node with a GPU driver. --no-gpu
+    # moves only those two to the CPU partition; everything else is already
+    # there.
     gpu_enabled_job_args = [
         '-A', profile.gpu_account if use_gpu else profile.cpu_account,
         '-p', gpu_partition if use_gpu else cpu_partition,
@@ -309,38 +282,22 @@ def queue_pipeline(pipeline_name, pgs, group_title, item_title,
         'uber_job_id': uber_job_id,
         'artifact_uuid': artifact_uuid,
     }
-    # Project whatever we were handed onto the stages this pipeline actually
-    # has. An uber config loads here (see the module docstring), and its
-    # `stages` carries spec/reg/prep entries that nothing below reads -- keeping
-    # them would write stages that never ran into the config we save. A stage
-    # missing from the incoming dict defaults to enabled, the same as when no
-    # stages are given at all, so a config naming only the stage it wants to
-    # change can't KeyError on the ones it left out.
+    # Keep only the stages this pipeline has, so the saved config doesn't list
+    # stages that never ran. A stage missing from the input defaults to enabled.
     given = kwargs.get('stages') or {}
     config['stages'] = {k: given.get(k, {'enabled': True, 'flags': []})
                         for k in STAGE_KEYS}
 
-    # --archive/--no-archive, when it was passed. None means "whatever the
-    # stages say", so an unpassed flag cannot overrule a loaded config -- which
-    # is why this is a tri-state rather than a `default=True` bool. Applied to
-    # `config['stages']` rather than to a separate variable so the saved config
-    # records what actually ran: a run that did not archive must not save a
-    # config claiming it did. The corollary is that reloading that config keeps
-    # archiving off until the stage is re-enabled (with `--archive`, or by
-    # editing the file), the same as any other carried-over stage.
+    # None means the flag wasn't given, so a loaded config wins. Written into
+    # the config so it records what ran; reloading it keeps archiving off until
+    # --archive.
     if archive is not None:
         config['stages']['archive'] = {**config['stages']['archive'],
                                        'enabled': archive}
 
-    # --publish/--no-publish, likewise when it was passed. It is a pipeline_recon
-    # flag rather than a stage of its own, so it is stated in the pgs stage's
-    # flags -- which is also what gets it into the saved config, and so into a
-    # resubmission, the same as any other recon flag.
-    # --mvs-smooth goes in the same flag list but the other side of the `--`:
-    # it is pgs-recon's flag, not pipeline_recon.py's (see _with_smooth_flag).
-    # Same list, though, so it reaches every stage job on one command line and
-    # lands in the saved config, which is what makes a resubmission smooth the
-    # way this run did. Applied after publish, so a config records both.
+    # Both go in the pgs stage's flags, so a saved config and a resubmission
+    # keep them. --mvs-smooth is pgs-recon's flag, so it goes after the `--`
+    # (see _with_smooth_flag).
     config['stages']['pgs'] = {
         **config['stages']['pgs'],
         'flags': _with_smooth_flag(
@@ -352,12 +309,9 @@ def queue_pipeline(pipeline_name, pgs, group_title, item_title,
     run_pgs = config['stages']['pgs']['enabled']
     run_archive = config['stages']['archive']['enabled']
 
-    # An archive transfer of a dataset that was never published would ask Globus
-    # for a path that does not exist. main() turns the archive off for a
-    # --no-publish run, and refuses the two flags together when both were passed,
-    # so reaching here means a batch file asking for both -- name it rather than
-    # dropping a stage the file asked for, or queueing a transfer that cannot
-    # work.
+    # An unpublished dataset has nothing to archive. main() handles the flags,
+    # so only a batch file asking for both gets here; say so rather than drop a
+    # stage.
     publishing = pipeline_recon.publishes(config['stages']['pgs']['flags'])
     if run_pgs and run_archive and not publishing:
         print_fmt(HTML(
@@ -368,12 +322,8 @@ def queue_pipeline(pipeline_name, pgs, group_title, item_title,
         if not dry_run:
             sys.exit(1)
 
-    # The reconstruction is the whole point of this pipeline, so unlike the uber
-    # submitter -- where a disabled stage means "reuse an existing dataset that
-    # a later stage consumes" -- there is nothing to reuse it for. Staging would
-    # copy a scan to the cluster that no job reads, and the archive transfer
-    # depends on the last recon job, so it would be skipped. Only a hand-edited
-    # batch file can get here; say so rather than queueing a no-op pipeline.
+    # This stage is the whole pipeline, so disabling it leaves nothing to do.
+    # Only a hand-edited batch file can get here.
     if not run_pgs:
         print_fmt(HTML('<ansired>ERROR: PGS stage disabled, but it is the only '
                        'stage of this pipeline that produces a dataset; there '
@@ -381,21 +331,14 @@ def queue_pipeline(pipeline_name, pgs, group_title, item_title,
         if not dry_run:
             sys.exit(1)
 
-    # Published dataset path, relative to the data root -- see
-    # common.processed_rel_dir(). This stage always runs (a disabled `pgs` was
-    # refused above), so there is no existing dataset to reuse and none of the
-    # uber submitter's legacy-path handling applies here.
+    # Relative to the data root; see common.processed_rel_dir(). This stage
+    # always runs, so there is never an existing dataset to reuse.
     pgs_out_path = (processed_rel_dir(object_name, PROCESSED_TYPE_PGS) /
                     f'{pipeline_name}_recon_{ts}')
 
-    # Resolve the stage containers up front (newest version-sorted match per
-    # name) so a missing or misnamed .sif fails here, interactively on the login
-    # node, instead of once the chain reaches the front of the queue. Both are
-    # passed explicitly to the stage jobs so the whole reconstruction pins one
-    # consistent pair even if a newer container lands mid-run -- which matters
-    # more here than anywhere else, since the chain spans five jobs and the
-    # best part of a day. A dry run resolves them too -- that's the preflight
-    # check worth having -- but reports a miss instead of exiting.
+    # Resolved now so a missing container fails at submission, and passed to the
+    # jobs so a newer one can't be picked up mid-run. A dry run reports a miss
+    # instead of exiting.
     pgs_recon_c = rt_c = None
     if run_pgs:
         pgs_recon_c = uber._resolve_stage_container(
@@ -403,10 +346,8 @@ def queue_pipeline(pipeline_name, pgs, group_title, item_title,
         rt_c = uber._resolve_stage_container(
             'registration-toolkit', profile.containers_dir, dry_run)
 
-    # Resolve the recon stage jobs up front, for the same reason as the
-    # containers: the operator's extra recon flags decide the pipeline shape,
-    # and therefore which stage jobs exist at all. A flag that can't be read
-    # that way has to fail here, not in the third job of a chain.
+    # The extra recon flags decide which stage jobs exist, so a bad one has to
+    # fail here, not partway down the chain.
     recon_plan = None
     if run_pgs:
         try:
@@ -443,11 +384,9 @@ def queue_pipeline(pipeline_name, pgs, group_title, item_title,
                             f'Data staging ({uber_job_id})', [pgs_rel_path]),
         enabled=run_staging)
 
-    # Queue the 3D recon jobs: one per stage, each sized for the stages it runs,
-    # chained so the next starts only if the previous one succeeded, plus the
-    # failure sentinel an OOM-killed stage needs (see submit_recon_chain).
-    # pgs_id is the last stage's id -- the job that publishes the dataset -- so
-    # the archive depends on it and it is the id recorded for the PGS process.
+    # One job per stage, each starting only if the last succeeded, plus the
+    # failure sentinel. pgs_id is the publishing job: the archive depends on it
+    # and hercdb records it.
     config['pgs_out_path'] = str(pgs_out_path)
     # Minted here rather than by the job so hercdb has it from submission on.
     pgs_uuid = pipeline_meta.new_dataset_uuid()
@@ -508,11 +447,8 @@ def queue_pipeline(pipeline_name, pgs, group_title, item_title,
                            '--record-pipeline to record it anyway.'
                            '</ansiyellow>'))
 
-    # Record the submitted pipeline + its one process in hercdb. Off by default
-    # under --dry-run (see main()), but callers can opt in to verify the write
-    # path before a real submission, in which case the placeholder slurm id
-    # printed above is what gets recorded. The output path is data-root-relative,
-    # matching the config; the raw input path stays exactly as hercdb recorded it.
+    # Off by default for a dry run. The output path is relative to the data
+    # root; the raw input path must stay exactly as hercdb recorded it.
     if record:
         stages_to_record = []
         if run_pgs:
@@ -571,10 +507,9 @@ def main():
                              'in place for inspection, publishes nothing, and '
                              'turns the archive transfer off with it. It is not '
                              'recorded in hercdb either.')
-    # Tri-state like --archive/--publish, but it reaches pgs-recon through
-    # pipeline_recon.py's passthrough rather than being one of that script's own
-    # flags -- see _with_smooth_flag(). Validated here so a bad value is a
-    # login-node error rather than a job that dies on startup.
+    # Unset means "leave it alone", like --archive. Passed through to pgs-recon
+    # (see _with_smooth_flag) and checked here so a bad value fails at
+    # submission.
     parser.add_argument('--mvs-smooth', metavar='N',
                         type=_non_negative_int, default=None,
                         help='Mesh smoothing iterations for ReconstructMesh '
@@ -766,13 +701,9 @@ def main():
         submit()
         return
 
-    # Unattended, every way out of a submission has to end in this one summary
-    # line and a deliberate exit code. Whatever went wrong, part of the batch may
-    # already be in the scheduler, so neither sbatch's own exit status (it exits
-    # the process with whatever the sbatch command returned, which could be the 2
-    # that means "nothing was submitted, retry verbatim" here) nor a traceback's
-    # exit 1 can be left to decide what the caller sees. run_batch()'s finally
-    # block has already printed and saved the ids of whatever did queue.
+    # Unattended, every outcome must end in a summary line and a deliberate exit
+    # code. Part of the batch may be queued, and sbatch's own 2 would read as
+    # "nothing submitted, retry".
     try:
         submit()
     except SystemExit:
@@ -792,13 +723,9 @@ if __name__ == '__main__':
     except (KeyboardInterrupt, EOFError) as e:
         print()
         if uber.headless():
-            # With no terminal, none of this is an operator saying stop: it is a
-            # prompt (or a login flow inside a dependency, as the Globus
-            # command-line one does) reading a stdin that isn't there. Exiting 0
-            # would report a clean run to a wrapper whose batch may be
-            # half-submitted; 1 tells it to reconcile, which is the safe answer
-            # either way given there is no duplicate protection on a retry. See
-            # uber.headless() -- this holds with or without --non-interactive.
+            # With no terminal this is a prompt reading a missing stdin, not an
+            # operator stopping. Exit 1 so the caller checks for a
+            # half-submitted batch.
             print_fmt(HTML(
                 f'<ansired>ERROR: interrupted ({type(e).__name__}); a prompt or '
                 f'a login tried to read stdin, and there is no terminal to read '

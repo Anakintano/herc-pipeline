@@ -26,93 +26,34 @@ from common import (Layout, PROCESSED_TYPE_REG,
                     run_container, step, publish as publish_dataset)
 import metadata as pipeline_meta
 
-# The cluster this job is running on, resolved from $EL_CLUSTER -- which the
-# submitter pinned with cluster.export_cluster() and `sbatch --export=ALL`
-# forwarded. Stage jobs deliberately take no --cluster: the environment is
-# authoritative about the cluster, the submitter is authoritative about paths
-# (it passes --processed-root), so the two cannot disagree. Resolved here as a
-# value rather than read from module constants, which used to snapshot whichever
-# profile was active when `common` was imported.
+# The cluster this job runs on, from the $EL_CLUSTER the submitter pinned. Stage
+# jobs take no --cluster, so they can't disagree with it.
 _PROFILE = load_profile()
 _LAYOUT = Layout(_PROFILE)
 
-# The measured spectral camera: MegaVision E7 intrinsics (fx = fy = 21700.2,
-# stable to 0.004% over three years of captures) plus the generic prior pose
-# that pgs-localize converged from on all twelve measured datasets. Supplying a
-# whole camera is what sends resection down P3P rather than letting DLT estimate
-# a degenerate intrinsic -- and a degenerate focal is silent here, because at
-# this rig's near-fronto-parallel geometry it is absorbed into standoff to four
-# significant figures and leaves a clean residual.
-#
-# Read from the cluster's configs dir, beside pgs-recon's own default config
-# (`pipeline_recon.PGS_CONFIG_FILE`), so the two files the pipeline reads from
-# there are deployed and updated the same way -- see NEW_CLUSTER_SETUP.md's
-# "Move required files into place". A cluster it was never copied to fails at
-# submission rather than in the job; see
-# `submit_registration_pipeline._camera_file_problem()`.
-#
-# It is emphatically NOT resolved relative to this script. `sbatch` is handed
-# the script, so SLURM copies it into the spool directory and runs the copy:
-# `__file__` in a queued job names something like
-# /var/spool/slurmd/job12345/slurm_script, with no `configs/` beside it. That is
-# the same reason `add_cwd_to_path()` is called above -- the sibling modules are
-# unreachable by `__file__` too, and the submit directory is what actually
-# points at the checkout. A bundled default here could never have worked in a
-# queued job; nothing caught it because no REG stage has run in production yet.
-#
-# --camera overrides it, which is how a re-measurement is tried before being
-# deployed. The cost of deploying rather than bundling is that re-measuring the
-# rig becomes a deployment as well as a commit, and a cluster left behind keeps
-# registering against a stale camera. Each run records `camera_file_contents` in
-# full, so which camera solved a given dataset stays answerable regardless.
+# The measured spectral camera (intrinsics plus a prior pose), read from the
+# cluster's configs dir. Not relative to `__file__`: SLURM runs a spooled copy
+# of this script with no `configs/` beside it. --camera overrides it.
 SPECTRAL_CAMERA_NAME = 'spectral_camera.txt'
 SPECTRAL_CAMERA_FILE = _PROFILE.configs_dir / SPECTRAL_CAMERA_NAME
 
-# The master copy, versioned with the code: what gets deployed to `configs_dir`,
-# and what the tests read to check the measured constants are well-formed and
-# agree with DEFAULT_EXPECTED_STANDOFF below.
-#
-# `__file__` is sound here and not above because nothing in a queued job reads
-# this -- only the test suite and anything that *imports* this module, both of
-# which run from the checkout, where `__file__` is the real path. (That is also
-# why `cluster.BUNDLED_CONFIG` and `metadata.git_info()` are fine: an imported
-# module is never the file SLURM copied.) A job falling back here would hide a
-# missing or stale deployment, so no run reads it.
+# The master copy to deploy to `configs_dir`, also read by the tests. No run
+# falls back to it, since that would hide a stale deployment.
 BUNDLED_SPECTRAL_CAMERA_FILE = (Path(__file__).resolve().parent / 'configs'
                                 / SPECTRAL_CAMERA_NAME)
 
-# Expected camera-to-scene standoff in centimetres, and how far the solved value
-# may sit from it before the gate trips. The tolerance is the REVIEW threshold;
-# pgs-localize FAILS the row at twice it, so 1.5 here means review beyond 1.5 cm
-# and fail beyond 3.0 cm -- wider than the 1/2 cm that section 12 of the workplan
-# calibrated against the corpus, which measured Z rigid to sd 0.395 cm.
-#
-# This is the only gate independent of the correspondence set, which is what
-# makes it the one that catches a frame error or a degenerate focal -- both of
-# which produce a bit-identical clean residual and sail through every other row.
-# The pipeline therefore always passes it: pgs-localize leaves the gate `unset`
-# when no expected value is given, and an unset gate is not a pass.
-#
-# It restates the standoff already implicit in SPECTRAL_CAMERA_FILE's prior pose
-# (whose world-to-camera t_z is 154.16), because pgs-localize takes the two
-# separately. Re-measure both together.
+# Expected camera distance in cm, and the tolerance: review beyond it, fail
+# beyond twice it. The only gate that catches a frame error or bad focal length.
+# Re-measure together with the camera file's prior pose.
 DEFAULT_EXPECTED_STANDOFF = 154.2
 DEFAULT_STANDOFF_TOLERANCE = 1.5
 
-# Query band for the localization. Render-and-match needs the query and the mesh
-# to be the same modality: pgs-localize renders <stem>_IR940.obj and matches that
-# render against this image, so the RGB PSC composite -- what the old sparse path
-# used -- is the wrong input however well it images the sample.
-#
-# `_FN` and not one of the `_FE*` enhancements: those are tone-mapped variants,
-# and the measured 1.81-2.53 px held-out band was established on `_FN`.
+# pgs-localize matches this against a render of the IR940 mesh, so it must be
+# the 940 band, not RGB. `_FN` rather than `_FE*`, which are tone-mapped.
 REG_BAND_PATTERN = '*MB940IR_*_FN.tif'
 
-# Whether the finished dataset is moved out of the working directory into the
-# processed tree. On for every real run; --no-publish is for inspecting a test
-# registration where it was built -- the pgs-localize report, the QA renders and
-# the alignment diffs, loose beside the meshes. It does not hold back the
-# intermediates: those are packed into intermediate.tar.gz either way.
+# Whether the dataset is moved into the processed tree. --no-publish is for
+# inspecting a test registration where it was built.
 PUBLISH_DEFAULT = True
 
 _PUBLISH_FLAG_TOKENS = {'--publish': True, '--no-publish': False}
@@ -153,14 +94,8 @@ def camera_file_problem(profile) -> Optional[str]:
 # Enhancement pass used as the target of the IR940-vs-IR1050 alignment diff.
 IR_DIFF_ENHANCEMENT = 'FE1'
 
-# Gate rows in pgs-localize's report, and what the pipeline does with each.
-# `unset` is not a pass -- it means the gate had nothing to judge, which for the
-# standoff row means the pipeline failed to supply an expected value and is a
-# configuration error here rather than a result about the data.
-# Mesh Z extent, min/max, over the twelve datasets the standoff expectation was
-# validated on. Outside it the expectation is untested rather than wrong -- a
-# taller sample sits its scene origin higher, and no data bounds that -- so a
-# failed standoff row is downgraded to review.
+# Mesh Z extent (cm) over the twelve datasets the expected standoff was
+# validated on. Outside it, a failed standoff is downgraded to review.
 VALIDATED_MESH_Z_EXTENT_CM = (1.55, 3.85)
 
 GATE_PASS = 'pass'
@@ -232,11 +167,9 @@ def check_localize_gates(report: dict, logger, allow_failure: bool,
                      'treat an unjudged solve as a passing one')
         sys.exit(1)
 
-    # The standoff row first and by name. It is the one gate that can be `unset`
-    # through a pipeline mistake rather than a data problem, and reporting that
-    # as a generic gate failure would send someone looking at the sample. A row
-    # that is missing entirely is the same thing wearing another hat -- a tool
-    # that never judged the distance -- and must not read as a pass either.
+    # Standoff first and by name: `unset` or missing means the pipeline never
+    # supplied an expected value, not a problem with the sample. It must not
+    # read as a pass.
     if gates.get('standoff', GATE_UNSET) == GATE_UNSET:
         logger.error('pgs-localize reported no usable standoff gate (missing or '
                      '`unset`), which means it was given no expected standoff or '
@@ -449,10 +382,8 @@ def main():
         sys.exit(1)
     rgb_file = require_n(spec_dir, '*_PSC.tif', logger=logger)
     ir_files = sorted(require_n(spec_dir, '*1050IR*_FE*.tif', 4, logger=logger))
-    # The localization query. Solved from the native 940 band against the 940
-    # mesh; every band is then retextured through that one camera, which they
-    # share because the spectral capture does not move between them -- measured
-    # at a 0.17-0.23 px median offset between the 940 and 1050 frames.
+    # Solved from the 940 band; every band is then textured through that one
+    # camera, since the capture doesn't move between bands.
     ir940_query = require_n(spec_dir, REG_BAND_PATTERN, logger=logger)
 
     if not args.camera.exists():
@@ -467,19 +398,15 @@ def main():
     logger.info(f'color image (CIELab master): {str(rgb_file)}')
     logger.info('IR images:\n - ' + '\n - '.join(str(i) for i in ir_files))
 
-    # working paths. The report and the QA render ship loose beside the alignment
-    # diffs rather than into intermediate.tar.gz: they are the same category of
-    # thing, and a frame error moves no residual, so the render is the only
-    # artifact that can catch one -- burying it in a tarball defeats it.
+    # The report and QA render ship loose, not in intermediate.tar.gz: the
+    # render is the only thing that shows a frame error.
     recon_dir = working_dir / 'recon'
     calib_dir = working_dir / 'calibrate'
     camera_file = working_dir / f'{out_stem}_spectral_camera_calib.txt'
     localize_report = working_dir / f'{out_stem}_localize_report.json'
     localize_qa = working_dir / f'{out_stem}_localize_qa.png'
-    # _CIELAB, not _RGB: the texture is the untouched spectral master, which is a
-    # CIELab TIFF (untagged, so D50). The name used to say RGB and was simply
-    # wrong about the colorspace -- and now has to be right, because _sRGB sits
-    # beside it and the two differ in exactly that.
+    # _CIELAB, not _RGB: the texture is the untouched 16-bit CIELab master.
+    # _sRGB beside it differs in exactly that.
     cielab_mesh = working_dir / f'{out_stem}_CIELAB.obj'
     srgb_mesh = working_dir / f'{out_stem}_sRGB.obj'
     pgs_rgb_render = working_dir / f'{out_stem}_pgs_from_spectral_cam.tif'
@@ -511,11 +438,8 @@ def main():
         pipeline_meta.container_entry(
             'registration-toolkit', rt_container, rt_overlay),
     ]
-    # The camera file's *contents*, not just its path. It is the whole intrinsic
-    # this registration rests on, it is bundled with the code rather than derived
-    # per dataset, and a path alone points at a file that may have been
-    # re-measured since -- so the record has to carry what this run was actually
-    # handed.
+    # The camera file's contents, not just its path: the file may be re-measured
+    # later, and this registration rests on it.
     processing_params = {
         'output_stem': out_stem,
         'camera_file': str(args.camera),
@@ -546,24 +470,9 @@ def main():
     )
     pipeline_meta.write_metadata(working_dir, job_metadata)
 
-    # Pull the recon manifest out of the archive. That is now the whole of it.
-    #
-    # The manifest is matched by wildcard rather than named: pgs-recon 2.0 renamed
-    # it `pgs-recon.json` and an older archive carries `metadata.json`, so a
-    # root-anchored `*.json` takes whichever is there where naming both would make
-    # tar fail on the absent one.
-    #
-    # What used to come out and no longer does: `mvg` (~2.2 GB of .feat/.desc
-    # regions), the centering transform, and the recon's own textured mesh. The
-    # mesh backend reads none of them -- it renders <stem>_IR940.obj, which ships
-    # loose -- and pgs-retexture in --calibration mode needs nothing from
-    # --recon-dir but this manifest. Dropping the regions extraction is the main
-    # operational win of the change, and it also makes the pipeline independent of
-    # whether regions survive archiving at all, which is an open question.
-    #
-    # The manifest's textured-mesh entry is no longer checked either: it was a
-    # proxy for "the reconstruction finished texturing", and requiring
-    # *_IR940.obj and *_centered.obj above already answers that directly.
+    # Only the recon manifest is needed from the archive. Matched by wildcard
+    # because pgs-recon 2.0 renamed it, and tar fails on a name that isn't
+    # there.
     with step(logger, 'extracting recon manifest from recon archive'):
         recon_dir.mkdir(parents=True, exist_ok=True)
         run(['tar', '-xzf', str(recon_archive), '-C', str(recon_dir),
@@ -575,17 +484,9 @@ def main():
                          f'its root.')
             sys.exit(1)
 
-    # Localize the spectral camera by rendering the IR940 mesh and matching that
-    # render against the native 940 band.
-    #
-    # Mesh-only, so no --input-scene/--matches-dir and no --sfm-transform: the
-    # mesh is already in the centered frame the pose is wanted in, and there is no
-    # scene to move into it. Chaining a sparse resection on top would move the
-    # solved pose by about 0.15 mm, against a measured accuracy floor of ~150 um
-    # that is set by the reconstruction rather than the camera -- it is not worth
-    # the regions extraction it costs.
-    #
-    # --expected-standoff is not optional. See DEFAULT_EXPECTED_STANDOFF.
+    # Match a render of the IR940 mesh against the 940 band. The mesh is already
+    # in the frame the pose is wanted in, so no SfM scene is needed.
+    # --expected-standoff is required; see DEFAULT_EXPECTED_STANDOFF.
     with step(logger, 'localizing spectral camera'):
         calib_dir.mkdir(parents=True, exist_ok=True)
         calib_json = calib_dir / f'{out_stem}_spectral_calibration.json'
@@ -622,36 +523,9 @@ def main():
                              z_extent)
         pipeline_meta.record_measurements(job_metadata, measured)
 
-    # Retexture the centered mesh from each spectral modality, reusing the one
-    # calibration for every band. The calibration records the 940 band as its
-    # view, but that is provenance only: in --calibration mode pgs-retexture
-    # textures from the single image given by -i, whatever it is named.
-    #
-    # The color band is retextured twice, from the same image through the same
-    # calibration, differing only in what the atlas is written as.
-    #
-    # _CIELAB is the master deliverable and takes no --convert-texture: its atlas
-    # is the spectral master untouched, 16bpc CIELab, which is what anyone
-    # measuring off this mesh needs and the only version from which the others
-    # can still be derived. The alignment diffs below resolve its texture by
-    # suffix, so it is also the one that must stay a .tif.
-    #
-    # _sRGB is the same geometry with an 8-bit sRGB atlas, and exists because a
-    # 16bpc CIELab TIFF does not open in MeshLab or Blender -- the master is
-    # correct and unreadable to most of the people we hand it to. It is a
-    # convenience, never the reference: nothing downstream measures off it, and
-    # `pipeline_webify` deliberately still builds its web derivatives from the
-    # CIELab master so the Lab->sRGB conversion happens once, from full depth,
-    # rather than being inherited from this already-quantized atlas.
-    #
-    # --convert-texture takes no parameters and there is nothing to tune here:
-    # pgs_recon.utils.images.prepare_8bit_image writes `{stem}.jpg` at a
-    # hardcoded quality=100, and project_texture_mesh then copies it beside the
-    # mesh as `{mesh stem}.jpg`. Note that quality=100 is *not* artifact-free:
-    # imageio's writer still defaults to 4:2:0 chroma subsampling, so the atlas
-    # carries full luma and half-resolution chroma. That is invisible on these
-    # largely achromatic surfaces and is not controllable from the CLI -- fixing
-    # it means `subsampling=0` (or a lossless format) upstream in pgs-recon.
+    # Colour is textured twice. _CIELAB is the untouched 16-bit master and must
+    # stay a .tif; measure from that. _sRGB is an 8-bit copy for viewers that
+    # can't open it, and nothing downstream uses it.
     with step(logger, 'retexturing spectral color (CIELab master)'):
         run_container([
             'pgs-retexture',
@@ -745,12 +619,8 @@ def main():
 
     # Finalize dataset metadata: hash outputs, set complete=true.
     logger.info('finalizing dataset metadata')
-    # Both halves of --qa-render: the render at the solved pose, and the
-    # difference against the query that pgs-localize writes as a `_diff`-suffixed
-    # sibling of the path it was given. That second name is derived rather than
-    # stated, and it is the one artifact here nothing downstream consumes -- so a
-    # missing one is a warning, not a `stat` traceback that fails an otherwise
-    # finished job at its last step.
+    # The QA render and the `_diff` image pgs-localize writes beside it. Nothing
+    # downstream uses the second, so a missing one is only a warning.
     qa_renders = []
     for path in (localize_qa,
                  localize_qa.with_name(
@@ -760,10 +630,8 @@ def main():
         else:
             logger.warning(f'pgs-localize QA render not found at {path}; '
                            f'not recorded')
-    # Each mesh's `.mtl` and texture go in beside it. These retextures are
-    # projective-UV, so each is a single atlas at a name derived from the mesh --
-    # but that is a property of this path, not something a reader should have to
-    # know, and the CIELab master's `.tif` is the file anyone measures off.
+    # Each mesh's `.mtl` and texture are listed, so readers don't have to guess
+    # names. The CIELab `.tif` is the one to measure from.
     def _sidecars(mesh):
         return pipeline_meta.file_entries(
             pipeline_meta.mesh_sidecars(mesh), working_dir)
@@ -792,10 +660,8 @@ def main():
     }
     pipeline_meta.finalize(working_dir, job_metadata, outputs)
 
-    # Copy to the processed directory, then drop the working directory.
-    # --no-publish stops here instead: the dataset is finished either way -- the
-    # metadata record was closed above -- it just isn't anywhere anything else
-    # can read, which is the point when you want to look it over in place.
+    # Copy to the processed directory, then drop the working one. With
+    # --no-publish the finished dataset stays where it was built.
     if args.publish:
         publish_dataset(working_dir, processed_dir, logger)
     else:

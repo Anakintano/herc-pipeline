@@ -1,12 +1,7 @@
 #!/usr/bin/env python3
-# Defaults for a standalone `sbatch pipeline_recon.py`; the submitter passes
-# --job-name/--output/--time (and per-stage --cpus-per-task/--mem) explicitly,
-# and those win over anything set here.
-#
-# Deliberately no --mail-type: the submitter queues the recon stage jobs without
-# one so the failure sentinel is the single email a broken reconstruction sends.
-# A header here is *not* overridden -- there is no command-line --mail-type to
-# beat it -- so `--mail-type=END` made every stage job mail on completion.
+# Defaults for a standalone `sbatch`; the submitter overrides them. No
+# --mail-type on purpose: it can't be overridden, and the failure sentinel is
+# the one email a broken reconstruction should send.
 
 import argparse
 import json
@@ -38,76 +33,36 @@ from common import (Layout, PROCESSED_TYPE_PGS,
                     rss_str, step, publish as publish_dataset)
 import metadata as pipeline_meta
 
-# The cluster this job is running on, resolved from $EL_CLUSTER -- which the
-# submitter pinned with cluster.export_cluster() and `sbatch --export=ALL`
-# forwarded. Stage jobs deliberately take no --cluster: the environment is
-# authoritative about the cluster, the submitter is authoritative about paths
-# (it passes --processed-root), so the two cannot disagree. Resolved here as a
-# value rather than read from module constants, which used to snapshot whichever
-# profile was active when `common` was imported.
+# The cluster this job runs on, from the $EL_CLUSTER the submitter pinned. Stage
+# jobs take no --cluster, so they can't disagree with it.
 _PROFILE = load_profile()
 _LAYOUT = Layout(_PROFILE)
 
-# ArUco marker edge on the EduceLab sample square, in cm. Derived from the
-# sample square placement guide: the ChArUco square length is 0.6667 cm (2/3)
-# and the board uses a 7/10 marker-to-square ratio (CharucoBoard({3,3}, 10, 7)),
-# so the marker edge is 2/3 * 7/10 = 7/15 cm. This is the real-world size that
-# pgs-recon's --mvg-autoscale measures against (see pgs-global-scaler).
+# ArUco marker edge on the EduceLab sample square, in cm: a 2/3 cm ChArUco
+# square times the board's 7/10 marker ratio. --mvg-autoscale measures against
+# it.
 SAMPLE_SQUARE_MARKER_CM = 2 / 3 * 7 / 10
 
 # The pgs-recon stage whose output the cheirality gate below judges. Named
 # rather than indexed because it is the *solve*, wherever it sits in calibrate's
 # span, and because `--from`/`--to` take it by name.
 SFM_PGS_STAGE = 'sfm'
-# Fraction of the sparse cloud that must sit in front of a camera for a solve to
-# be believed, taken as the median over every pose in it.
-#
-# openMVG's global engine can return a cheirality-inverted solution: every pose a
-# proper rotation, but the structure reflected through the camera centres so that
-# it sits *behind* them. That is a wrong solve, not a gauge freedom, and nothing
-# downstream of reprojection error can see it -- a pinhole projects a point at
-# negative depth to the same pixel, so the sign cancels. It otherwise surfaces
-# twenty-three minutes later, as pgs-global-scaler failing to triangulate a
-# single sample-square corner.
-#
-# The measurement separates the two cases completely -- an inverted solve reads
-# 0.000 and a correct one 1.000, over 840 poses each -- so this threshold is a
-# midpoint rather than a tuned value. The median, not the minimum or the count: a
-# correct solve has one pose right on the threshold, because a camera at the edge
-# of the raster looks across the bed rather than down at it, so any gate reading
-# the tail would fire on a healthy scan. Measurements in DECISIONS.md.
+# Median fraction of the sparse cloud that must be in front of each camera.
+# openMVG can return an inverted solve that reprojection error can't see; it
+# reads 0.0, a correct one 1.0. Evidence in DECISIONS.md.
 CHEIRALITY_MIN_MEDIAN = 0.5
 
-# Cloud points sampled for that measurement. The statistic is a population
-# fraction over hundreds of thousands of points and both outcomes are saturated
-# at their ends, so a sample decides it as well as the whole cloud does, and it
-# keeps the check to a few seconds of pure Python over 840 poses.
+# Cloud points sampled for that measurement. Both outcomes are near 0 or 1, so a
+# sample decides it and keeps the check to a few seconds.
 CHEIRALITY_SAMPLE_POINTS = 2000
 
-# Re-solves the gate is allowed before it gives up on the scan.
-#
-# Retrying works because the inversion is not a property of the data: six runs of
-# PHerc0002Cr1 -- same images, same matches, same container, same arguments --
-# inverted twice. The solve is nondeterministic in its triplet subset, and the
-# final RMSE spans 0.000056 px across all six with the inverted runs mid-pack.
-#
-# Four retries, not two: at 1-in-3 three solves still lose 3.7% of jobs where
-# five lose 0.4%, and the wall clock has the room -- calibrate measures ~24m
-# against its 01:30:00 and a retry re-runs `sfm` alone at four to nine minutes,
-# so four land near 1h12m off the slowest calibrate on record. That sum is what
-# sizes the request rather than the other way round (see RECON_STAGES). The
-# 1-in-3 rate is this scan's own, not the corpus's -- the twelve-scan batch it
-# came out of inverted once -- so this is sized for the prone end, where
-# over-retrying costs queue time nobody notices. Full evidence in DECISIONS.md.
-#
-# It still gives up rather than re-solve forever: five inversions running is not
-# a lottery and wants an operator, not a sixth draw.
+# Re-solves allowed before giving up on a scan. The inversion is random (1 in 3
+# on the worst scan), so retrying works, and four fit in calibrate's wall time.
+# Evidence in DECISIONS.md.
 CHEIRALITY_SOLVE_RETRIES = 4
 
-# What openMVG's PLY writer colours the rig rather than the scene: a pose centre
-# and a pose-centre prior. Both are literals in its sfm_data_io_ply.hpp, set by
-# the writer instead of sampled from an image, so an exact match is what tells
-# the cameras in a scene dump apart from the structure around them.
+# Colours openMVG's PLY writer hardcodes for camera poses and pose priors. An
+# exact match tells cameras apart from scene points.
 _PLY_RIG_COLOURS = ((0, 255, 0), (0, 0, 255))
 
 # PLY scalar type names mapped to their `struct` codes. openMVG writes doubles
@@ -120,63 +75,25 @@ _PLY_STRUCT_CODES = {
     'float': 'f', 'float32': 'f', 'double': 'd', 'float64': 'd',
 }
 
-# Half-width (cm -- the mesh's own units, which --mvg-autoscale makes real) of
-# the band around the fitted ground surface that pgs-remove-ground-plane
-# classifies as ground: a vertex whose perpendicular distance to that surface
-# falls inside it is removed, and any face touching one goes with it. The slab
-# taken out is therefore 2x this thick.
-#
-# The value brackets this pipeline's noise perpendicular to the bed (17-25 um
-# rms) and nothing more, so 0.02 sits at 8-12 sigma of it. Measured working
-# range is 0.01-0.05: at 0.005 the band truncates the noise distribution rather
-# than bracketing a surface and the fit is refused on four scans in seven, and
-# at 0.1 removal reaches into the artifact on two in seven. What makes any
-# single value workable is that the fitted surface is degree 2, so it follows
-# the bed's own ~1 mm bow -- which no plane fit could, and which is why the bed
-# survived plane removal and shipped inside the deliverables.
-#
-# The tool prints its fitted-surface residual as a fraction of this threshold,
-# which is how a threshold is validated against a mesh other than ours. See
-# README.md ("Ground removal and component filtering") for that ratio's healthy
-# range and for the unit mismatch that hides behind a noise-floor refusal.
+# Half-width, in cm, of the band around the fitted bed surface that is removed
+# as ground. Working range is 0.01-0.05: lower and the fit is refused, higher
+# and it cuts into the artifact. See README.md ("Ground removal").
 GROUND_PLANE_THRESHOLD = 0.02
 
-# Connected components below this surface area (cm^2 -- the mesh's units after
-# --mvg-autoscale, whose marker size is given in cm) are dropped as
-# reconstruction debris.
-#
-# An area threshold rather than pgs-recon's own `--filter-cc largest` default,
-# because several items on one ground plane are legitimate output and
-# `largest` ships one of them and silently drops the rest. What the threshold
-# actually sweeps up is speckle: on the Fackelmann tray's 16.7M-face mesh the
-# real surface is a single 3315 cm^2 component, and the only other seven are
-# 4-28 faces each, under 0.001 cm^2.
-#
-# Half a square centimetre is the floor under a plausible 1x1 cm fragment --
-# the filter measures true surface area, not projected, so such a fragment
-# reads at 1 cm^2 or more -- and it still clears that speckle by ~500x.
+# Components smaller than this (cm^2) are dropped as debris. An area rather than
+# pgs-recon's `largest` default, which would silently drop all but one item on a
+# shared tray.
 COMPONENT_AREA_CM2 = 0.5
 
-# The two captures of a PGS scan this pipeline uses. A capture is one pass over
-# every capture position with its own lighting, so capture 0 is the set the
-# reconstruction solves from and capture 1 is the 940 nm band the finished mesh
-# is retextured from.
-#
-# Each index is named twice: to pgs-convert's --filter-cap, which is what lets
-# the two be enhanced differently, and to pgs-recon's own capture selection --
-# pgs-retexture's --capture below (and --import-capture, whose default is the 0
-# we already filter to). Constants because those pairs have to agree.
+# Capture 0 is what the reconstruction solves from; capture 1 is the 940 nm band
+# the mesh is retextured from. Used for both pgs-convert's --filter-cap and
+# pgs-retexture's --capture, which must agree.
 PRIMARY_CAPTURE = 0
 IR940_CAPTURE = 1
 
-# Enhancements for the IR940 band the finished mesh is textured from, tuned for
-# making the Greek legible. Its own recipe rather than the primary one plus a
-# stretch, so a retune of either band does not move the other. Capture 1 is
-# fixed-exposure on this rig, which puts the fragment inside raw [0.063, 0.19]
-# on every scan measured; the curve spends its output range there and fits the
-# mount and the specular hits above it into what is left. Corners are rounded
-# because -curves fits a natural cubic spline, and a spline told to turn a sharp
-# corner rings and inverts tones. Overridable with --ir940-convert-args.
+# Tuned to make Greek legible in the IR940 band, independently of the primary
+# recipe. Corners are rounded because -curves fits a spline that rings on sharp
+# ones. Override with --ir940-convert-args.
 IR940_CONVERT_ARGS = [
     '-gamma=0.4545',
     '-curves=0,0:0.1,0.05:0.2,0.101:0.277,0.179:0.316,0.283:0.348,0.391'
@@ -184,25 +101,13 @@ IR940_CONVERT_ARGS = [
     ':0.671,0.926:0.78,0.953:0.89,0.972:1,0.99',
 ]
 
-# What a raw PGS dataset holds, for `common.pgs_input_problem()`. A daily is a
-# flat directory of `<dataset>_<nnn>_<nnnnn>_<nn>.tif` beside its
-# `metadata.json`, so there is nothing below the top level to recurse into.
-# Only `pgs-convert` reads these, discovering them itself from `-i` and
-# selecting among them with `--filter-cap`; this glob exists purely to answer
-# "is there anything here to convert" before paying for a run to find out.
+# Only answers "is there anything to convert" for `common.pgs_input_problem()`.
+# A daily is a flat directory of .tif files; pgs-convert finds them itself.
 RAW_INPUT_GLOBS = ('*.tif',)
 
-# Colormapped 8bpc derivative of the depth map, rendered by pgs-depth-preview.
-# The depth TIFF ships at full bit depth as the measurement artifact; this PNG
-# exists so relief can be eyeballed without opening the TIFF in an analysis
-# tool. Both values are passed explicitly rather than left to the tool's
-# defaults, so the recorded metadata always describes the run.
-#
-# The clip is a percentile range taken over the valid pixels, which keeps a
-# handful of outlier texels from flattening the useful range. It makes the
-# preview's colors per-dataset: the same color does NOT mean the same depth in
-# two different datasets, which is why the full-depth TIFF remains the artifact
-# to measure against.
+# Colormapped 8-bit preview of the depth map. The clip is a percentile range, so
+# colours don't mean the same depth across datasets; measure from the TIFF.
+# Stated explicitly so the metadata records them.
 DEPTH_PREVIEW_COLORMAP = 'viridis'
 DEPTH_PREVIEW_CLIP = (2.0, 98.0)
 
@@ -214,17 +119,9 @@ PGS_CONFIG_FILE = _PROFILE.configs_dir / 'pgs-recon-import-global.txt'
 # wrote -- are resolved at packaging time (see stage_finish).
 ARCHIVED_DIRS = ('jpg', 'jpg_ir940', 'mvg', 'mvs')
 
-# Completion markers for the steps this script runs itself: one empty file per
-# step, named for that step's first output. Scaffolding for resuming a killed
-# job, not part of the dataset -- publish() keeps them out of it.
-#
-# They exist because "the output is there" is not the same question as "the tool
-# that writes it finished". A job killed mid-write leaves a half-converted
-# `jpg/` (a non-empty directory) or a truncated `.obj` (a file that exists),
-# either of which satisfies an existence check -- so the retry would skip the
-# step and reconstruct from a subset of the images, or retexture over a
-# truncated mesh, and publish the result saying nothing. A marker is written
-# only once the tool has exited 0; `_done` asks both questions.
+# Markers for steps that finished, so a resumed job doesn't trust output left
+# half-written by a killed one. Written only after the tool exits 0, and never
+# published.
 STEPS_DIR = '.steps'
 
 # Defaults for the three boolean flags that can remove a pgs-recon stage from
@@ -233,10 +130,8 @@ STEPS_DIR = '.steps'
 MVS_DENSIFY_DEFAULT = True
 MVS_REFINE_DEFAULT = True
 
-# `coarsen` is subordinate to `refine` in pgs-recon's own shape -- it prepares
-# refine's input and nothing else consumes it -- so this flag only means
-# anything while --mvs-refine is on, and `recon_stage_plan` gates it that way
-# rather than treating the two as independent.
+# Only matters while --mvs-refine is on: coarsen prepares refine's input and
+# nothing else uses it. `recon_stage_plan` enforces that.
 MVS_COARSEN_DEFAULT = True
 
 
@@ -256,202 +151,58 @@ class ReconStage(NamedTuple):
     gpu: bool
 
 
-# pgs-recon's `--mvs-smooth`, stated on every run rather than left to its own
-# default of 2. Zero because that default selects OpenMVS's `PMP::smooth_shape`
-# pass, which is one bug with two symptoms: it allocated without bound on ~16%
-# of `reconstruct` jobs past any `--mem`, and on the runs it survived it handed
-# `refine` a mesh whose Garland-Heckbert decimation ran 2-37x slower -- which is
-# what put 82% of Osloense refines past the wall clock. Skipping it cleared both
-# across seven paired reconstructions, at the price of a refined mesh ~18%
-# coarser on the object, which is below what this capture resolves but is the
-# number to revisit if that stops being true.
-#
-# Emitted before the passthrough, so `-- --mvs-smooth 2` still wins: pgs-recon
-# takes the last of a repeated option.
+# 0, not pgs-recon's default of 2: that smoothing pass ran out of memory on ~16%
+# of jobs and made refine far slower, at the cost of a ~18% coarser mesh.
+# `-- --mvs-smooth 2` still overrides it. See DECISIONS.md.
 MVS_SMOOTH_DEFAULT = 0
 
-# The texture atlas edge, stated on both texturing paths -- pgs-recon's `texture`
-# stage (`--texture-max-size`) and the IR940 retexture (`--max-texture-size`).
-# Both default to 0, unbounded, which this capture takes to one 16384-square
-# atlas; over the cap OpenMVS splits the same texels across several pages
-# instead, which is what web delivery can take (see DECISIONS.md). A textured
-# mesh is therefore an OBJ plus *n* images -- see `metadata.mesh_sidecars`.
-#
-# Emitted before the passthrough, so `-- --texture-max-size 0` undoes it.
+# Texture atlas edge for both texturing paths. Larger atlases are split into
+# pages, so a textured mesh is an OBJ plus n images (see
+# `metadata.mesh_sidecars`). `-- --texture-max-size 0` removes the cap.
 TEXTURE_MAX_SIZE = 8192
 
-# `--decimate-max-error`, the deviation budget the `decimate` stage is measured
-# against: the largest distance any point of either surface ends up from the
-# other. In the solved scene's units, which are centimetres because
-# --mvg-autoscale fits the sample square (SAMPLE_SQUARE_MARKER_CM) -- the same
-# units --gp-threshold is in -- so 0.1 is one millimetre.
-#
-# This number no longer *binds* the stage. It did, by search, until the
-# 2026-09-10 batch showed the search could not converge on it;
-# DECIMATE_RATIO_DEFAULT is the bound now, with `--decimate-prefer faces` making
-# it the one that wins. The budget is still stated on every job, still handed to
-# pgs-decimate, and still measured on the result and recorded in both
-# directions. It is a reported number, not a guarantee: on the twelve runs
-# behind that change a flat 0.3 ratio would have exceeded it on seven.
-#
-# Why 0.1 and not 0.15 or 0.07 is a measurement about papyrus: depth error on
-# these scans is ~55-86 um RMS correlated, a layer runs 150-500 um, and 0.1 is
-# the budget that keeps the *worst* surface displacement to a third or half of a
-# thin layer. 0.07 is below the floor the gate can reach at all and is a
-# pass-through with a crash risk. DECISIONS.md ("Choosing the 0.1 cm budget")
-# carries the evidence, including the two wrong ways of measuring the board that
-# were tried first.
-#
-# One thing to keep straight when reading a report against this: it is not a
-# displacement bound. It bounds the *symmetric* deviation, dominated by
-# original-to-decimated -- original geometry left with nothing near it, largely
-# noise spikes being deleted -- which runs 4-31x the `decimated_to_original`
-# figure. Reading the gate as "the surface moved a millimetre" is the mistake
-# this comment exists to prevent.
-#
-# It is the *default*, not the budget every run gets: an unscaled scene's units
-# are arbitrary, so `resolve_decimate_shape` withholds it under
-# --no-mvg-autoscale and leaves such a run undecimated unless the operator
-# states a budget of their own. It does not withhold one they *did* state.
-#
-# Zero here means "no deviation check", not "off" -- `--no-mvs-decimate` is the
-# real switch that replaced that convention in 2.0.0-alpha.9.
+# Deviation budget in cm, reported but not enforced: DECIMATE_RATIO_DEFAULT is
+# the limit. It includes deleted noise spikes, so it isn't how far the surface
+# moved. 0 means no check. See DECISIONS.md.
 DECIMATE_MAX_ERROR_CM = 0.1
 
-# `--mvs-decimate`, the stage's own switch since alpha.9 and on by default
-# there as it is here. It is an ordinary boolean shape flag now, so it joins
-# `--mvs-densify`/`--mvs-coarsen`/`--mvs-refine` in _SHAPE_FLAG_TOKENS and the
-# budgets stop deciding the shape between them.
+# `--mvs-decimate` switches the stage on or off. The budgets below don't.
 MVS_DECIMATE_DEFAULT = True
 
-# `--decimate-ratio`, the fraction of the mesh the stage is handed that it keeps,
-# and the target the run actually decimates to. Upstream's default since alpha.9
-# is this same 0.3; it is stated here anyway because every stage job states every
-# argument it depends on (an omitted one is inherited from the manifest's
-# `effective_args`).
-#
-# Why a ratio at all: the deviation search it replaces could not converge. Over
-# twelve runs the max deviation moved 1.36-3.86x while the candidate face count
-# moved 12-67x within a single object, four were not monotone, and the floor was
-# set by spike deletion rather than by the decimation -- at 36m-4h54m a mesh for
-# reductions as poor as 1.56x. Full evidence in DECISIONS.md ("Why the deviation
-# budget stopped being searched for"); read it before changing this number,
-# since 0.3 is where the searches landed rather than a geometric argument.
+# Fraction of the mesh to keep, and the target decimation actually uses. 0.3 is
+# where the old deviation search landed, not a geometric argument; read
+# DECISIONS.md before changing it.
 DECIMATE_RATIO_DEFAULT = 0.3
 
-# `--decimate-max-faces`, an absolute count that overrides the ratio rather
-# than joining it -- a count is more specific than a fraction. No default: it
-# exists for a deliverable that has to fit a viewer's budget, and for an
-# unscaled run, where a face count is the only budget that means anything
-# without a scale to read a distance in.
-DECIMATE_MAX_FACES_DEFAULT = None
-
-# `--decimate-prefer faces`, which keeps the face target binding when a
-# deviation budget is stated beside it. pgs-recon's own default is `error`, and
-# this is the deliberate inversion of the trade that default protects: the
-# failure mode becomes a mesh that lost a feature rather than one larger than
-# asked for, and the stage stays one round instead of searching. With it pinned,
-# DECIMATE_MAX_ERROR_CM is measured and reported but never acted on.
+# Keeps the face target binding when a deviation budget is also given;
+# pgs-recon's default, `error`, would search instead.
 DECIMATE_PREFER = 'faces'
 
-# The stage table. Consumed here to resolve each job's pgs-recon range, and by
-# submit_uber_pipeline.py to size and chain the jobs -- one definition, so the
-# submitter can never queue a job whose range this script would not run.
-#
-# Wall time is per stage job, so it includes this script's own work; memory is
-# the peak RSS `run_container` measures (ru_maxrss over the container tree), not
-# OpenMVS's VmPeak, which overstates what Slurm enforces. Each time request is
-# 1.5-3x its slowest measured run.
-#
-# Provenance of every figure, and what to re-measure before changing one, is in
-# DECISIONS.md ("Stage sizing"). Re-sizing from a fresh batch means reading
-# `pipeline/logs/`: every job records its own peak in its stage entry
-# (`environment.stages[].peak_rss_kb`) and run_recon_range logs what pgs-recon
-# measured for each of its own stages.
-#
-# Under-requesting is cheap: pgs-recon resumes from the stage records in its
-# manifest and stage_finish's steps are individually guarded, so an OOM costs
-# one stage -- and a stage job exits with the status of whatever died inside the
-# container, so `sacct` shows 137 for an OOM-killed binary rather than a flat 1.
+# The stage table: this script takes each job's pgs-recon range from it, and the
+# submitter sizes and chains jobs from it. Read DECISIONS.md ("Stage sizing")
+# before changing a figure.
 RECON_STAGES: Tuple[ReconStage, ...] = (
-    # 7m of raw->jpg conversion, then the openMVG span, where `matches` and
-    # `sfm` are the cost and both scale with how featureful the scene is rather
-    # than with the fixed image count.
-    #
-    # 01:30:00 is set by the retries, not by the slowest run: the cheirality
-    # gate re-solves an inverted scene up to four times, and 34m35s plus four of
-    # the slowest `sfm` is 1h12m. 64G is sized by the raw->jpg converter, not by
-    # openMVG, which peaks at 11.7 GiB here.
+    # The wall time covers four cheirality re-solves, not just the slowest run.
+    # Memory is sized by the raw->jpg converter, not openMVG.
     ReconStage('calibrate', ('import', 'features', 'matches', 'filter', 'sfm',
                              'robust', 'autoscale', 'colorize', 'convert'),
                cpus=32, mem='64G', time='01:30:00', gpu=False),
-    # The most predictable stage in the table: 12m43s-19m27s and 32.0-35.5 GiB
-    # across both batches, an 11% memory spread at a fixed rig and image count.
-    # A short wall matters here beyond paper, since densify holds a GPU and the
-    # fair-share limit reads the request.
+    # The most predictable stage. Keep the wall time short: it holds a GPU, and
+    # fair-share reads the request.
     ReconStage('densify', ('densify',),
                cpus=16, mem='64G', time='00:45:00', gpu=True),
-    # 96G is the 73.3 GiB ceiling plus ~30%. The peak is set before a mesh
-    # exists, by the Delaunay tetrahedralization -- ~0.99 GiB per M dense points
-    # -- so the lever is the dense cloud, not any mesh-side flag. The OOMs that
-    # prompted raising this to 240G were `--mvs-smooth`'s doing, not sizing (see
-    # MVS_SMOOTH_DEFAULT). The closest any stage runs to its own --mem, and the
-    # one row not to trim.
+    # Memory peaks in the Delaunay step and scales with dense points (~1 GiB per
+    # million). It runs closest to its request of any stage, so don't trim it.
     ReconStage('reconstruct', ('reconstruct',),
                cpus=16, mem='96G', time='02:00:00', gpu=False),
-    # Two pgs-recon stages in one job, because `coarsen` is preparation *for*
-    # refine and nothing else consumes it. It cuts the mesh to a face count
-    # before refine sees it, replacing the single-threaded CGAL pass RefineMesh
-    # would otherwise run, which killed 14 of our 84 refine jobs on the wall
-    # clock. --no-mvs-coarsen shortens this job's range rather than removing a
-    # job.
-    #
-    # Not a second `decimate`: the target is a face count with nothing to search
-    # for, and `EnsureEdgeSize` re-reduces this mesh 3.6-4.1x before refine's
-    # iteration zero anyway, so a geometric guarantee here would guarantee
-    # nothing about what ships. That guarantee is `decimate`'s.
-    #
-    # 04:30:00 is refine's own 04:00:00 plus half an hour for coarsen. coarsen
-    # costs 8m39s-20m44s and 7.8-16.5 GiB, both of which disappear inside
-    # refine's request -- which is what closed its separate job. The cost is
-    # that pgs-recon reports one high-water mark per call, so coarsen's own peak
-    # is no longer readable off a job log; its memory is predicted from
-    # reconstruct's face count instead (0.515-0.536 GiB per M input face).
-    #
-    # refine's 04:00:00 is still unmeasured under the current shape: the batch
-    # meant to settle it hung in OpenMVS's scale loop. Still the row to revisit.
+    # coarsen only prepares refine's input, so they share a job;
+    # --no-mvs-coarsen just shortens the range. refine's share of the wall time
+    # is still unmeasured in this shape. See DECISIONS.md.
     ReconStage('refine', ('coarsen', 'refine'),
                cpus=16, mem='168G', time='04:30:00', gpu=True),
-    # Decimate the deliverable to its face target before anything textures or
-    # resamples it, so it is textured once, at its final resolution.
-    #
-    # Nearly a second `coarsen`, deliberately: both state a face count over the
-    # mesh they are handed and neither searches. What separates them is what the
-    # count is *for* -- this stage's output is the deliverable, which is why the
-    # deviation budget stays stated and measured here even though it no longer
-    # binds (see DECIMATE_RATIO_DEFAULT).
-    #
-    # It runs before `finish`'s ground-plane removal, which is worth stating
-    # because the other order looks better and is not: the worst original vertex
-    # is on the object, not the ground, so removing the ground first reaches the
-    # same object mesh. Measured in DECISIONS.md.
-    #
-    # It shares this job because one round is bounded -- as an unbounded search
-    # it could not, since a slow decimation would have taken publication with
-    # it. `decimate` and `texture` are adjacent in pgs-recon's order, so this is
-    # one contiguous range and --no-mvs-decimate simply shortens it to
-    # ('texture', 'texture').
-    #
-    # The merge's real price is the cores: pgs-decimate is single-threaded and
-    # takes no --threads, so it idles fifteen of sixteen for 10-35 minutes. The
-    # cores are `texture`'s and it needs them, which is what forecloses cutting
-    # this row to cpus=1 and keeping the job.
-    #
-    # mem=76G unchanged -- sequential stages in one call share the *max* peak,
-    # not the sum, and 30.6 GiB is `finish`'s own. time=03:30:00 is the merge's
-    # only resource change: 1h28m21s of `finish` plus the slowest decimate round
-    # timed here is 2h08m33s, which 03:00:00 would clear by only 1.40x, under
-    # this table's 1.5x floor.
+    # Decimates first so the mesh is textured once, at final resolution.
+    # Decimation is single-threaded; the cores are for `texture`. See
+    # DECISIONS.md for why this precedes ground removal.
     ReconStage('finish', ('decimate', 'texture'),
                cpus=16, mem='76G', time='03:30:00', gpu=False),
 )
@@ -482,12 +233,8 @@ _SHAPE_FLAG_TOKENS = {
     '--no-mvs-decimate': ('mvs_decimate', False),
 }
 
-# The decimate stage's value-carrying flags. None of them moves the shape any
-# more -- `--mvs-decimate` above does that since pgs-recon 2.0.0-alpha.9 -- but
-# all four are still this script's own and still rejected in the passthrough,
-# for the reason `--mvs-smooth` is not: this script *records* what it asked for
-# in `processing_params`, and one of these after `--` would land after ours,
-# win, and leave the dataset record describing a run that did not happen.
+# Rejected in the passthrough: one given after `--` would win over ours and
+# leave the dataset record describing a run that didn't happen.
 DECIMATE_ERROR_FLAG = '--decimate-max-error'
 DECIMATE_FACES_FLAG = '--decimate-max-faces'
 DECIMATE_RATIO_FLAG = '--decimate-ratio'
@@ -510,10 +257,8 @@ class ReconShape(NamedTuple):
     mvs_decimate: bool
 
 
-# Whether the finished dataset is moved out of the working directory into the
-# processed tree. On for every real run; --no-publish is for testing a
-# reconstruction, where the interesting files are the intermediates that
-# publishing deletes.
+# Whether the dataset is moved into the processed tree. --no-publish is for
+# testing, and keeps the intermediates publishing would delete.
 PUBLISH_DEFAULT = True
 
 _PUBLISH_FLAG_TOKENS = {'--publish': True, '--no-publish': False}
@@ -676,11 +421,9 @@ def recon_shape(flags: Sequence[str]) -> ReconShape:
              'mvs_coarsen': MVS_COARSEN_DEFAULT,
              'mvs_refine': MVS_REFINE_DEFAULT,
              'mvs_decimate': MVS_DECIMATE_DEFAULT}
-    # --mvg-autoscale is not a shape flag -- `autoscale` lives inside
-    # calibrate's span, and calibrate runs either way -- but it decides whether
-    # the deviation budget's default applies, and so whether `decimate` stays
-    # in the shape of a run that stated no budget of its own (see
-    # `resolve_decimate_shape`). Last one wins, as with the rest.
+    # Not a shape flag itself, but it decides whether the default deviation
+    # budget applies, and so whether `decimate` runs (see
+    # `resolve_decimate_shape`). Last one wins.
     autoscale = True
     for token in head:
         known = _SHAPE_FLAG_TOKENS.get(token)
@@ -714,10 +457,8 @@ class ReconJob(NamedTuple):
     # The pgs-recon arguments every stage job shares, minus --from/--to.
     recon_args: List[str]
     threads: Optional[str]
-    # The decimate budgets as resolved (see resolve_decimate_budgets), not as
-    # passed: `main()` reads them to plan the chain and the metadata records
-    # them, and both want what pgs-recon was told rather than what the command
-    # line happened to say.
+    # As resolved, not as passed (see resolve_decimate_budgets), so the chain
+    # plan and the metadata both hold what pgs-recon was told.
     mvs_decimate: bool
     decimate_max_error: float
     decimate_max_faces: int
@@ -909,10 +650,8 @@ def build_parser() -> argparse.ArgumentParser:
                         default=SAMPLE_SQUARE_MARKER_CM,
                         help='Sample square ArUco marker size (in cm) used for '
                              'autoscaling. See pgs-global-scaler --marker-size.')
-    # First-class rather than passed through, because these -- with the two
-    # decimate budgets below -- are the only flags that can remove a stage from
-    # the pipeline shape, and the submitter has to know the shape to know which
-    # stage jobs to queue.
+    # First-class rather than passed through: these can remove a stage, and the
+    # submitter needs to know which stage jobs to queue.
     parser.add_argument('--mvs-densify', default=MVS_DENSIFY_DEFAULT,
                         action=argparse.BooleanOptionalAction,
                         help='Densify the point cloud before meshing. See '
@@ -957,10 +696,8 @@ def build_parser() -> argparse.ArgumentParser:
                              f'round -- which is what a deviation search is '
                              f'not. Overridden by --decimate-max-faces. See '
                              f'pgs-recon --decimate-ratio.')
-    # The other two decimate flags, which state a value rather than being
-    # switches. Both default to
-    # None, meaning unstated -- what an unstated one resolves to is
-    # resolve_decimate_budgets', because it depends on --mvg-autoscale.
+    # None means unstated; resolve_decimate_budgets picks the value, since it
+    # depends on --mvg-autoscale.
     parser.add_argument('--decimate-max-error', metavar='CM', default=None,
                         type=_decimate_max_error,
                         help=f'Deviation budget for the decimate stage, in '
@@ -1023,23 +760,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     env_args = parser.add_argument_group('workflow')
     env_args.add_argument('--working-root', type=Path, default=_LAYOUT.working_dir)
-    # Publishing is what makes a run's output a dataset; --no-publish is for
-    # testing one. It leaves everything -- deliverables, step markers,
-    # intermediate.tar.gz, the dataset record -- in the working directory, which
-    # is also what a debugging run wants to look at, and skips the cleanup that
-    # would delete it. Nothing downstream can read the result: the published
-    # path is what the submitter told hercdb and what an archive transfer would
-    # send, and with this off nothing lands there.
+    # --no-publish leaves everything in the working directory, for testing.
+    # Nothing downstream can read the result, because the published path is what
+    # hercdb and the archive use.
     env_args.add_argument('--publish', default=PUBLISH_DEFAULT,
                           action=argparse.BooleanOptionalAction,
                           help='Move the finished dataset into the processed '
                                'tree and remove the working directory. '
                                '--no-publish leaves the whole working directory '
                                'in place, for inspecting a test run.')
-    # Where the finished dataset is published. Every submitted run is told this
-    # explicitly -- the submitter owns the object-scoped layout
-    # (Processed/<OBJECT>/PGS) and is the single authority on it. The flat default
-    # is for a standalone run, which has no object name to hand.
+    # The submitter always passes this, since it owns the Processed/<OBJECT>/PGS
+    # layout. The flat default is for standalone runs.
     env_args.add_argument('--processed-root', type=Path,
                           default=_LAYOUT.processed_dir(PROCESSED_TYPE_PGS))
     pipeline_meta.add_dataset_uuid_arg(env_args)
@@ -1082,10 +813,9 @@ def build_job(args) -> ReconJob:
                  f'{DECIMATE_ERROR_FLAG} and {DECIMATE_FACES_FLAG}, which the '
                  f'submitter reads to decide which stage jobs to queue.')
 
-    # The decimate budgets, resolved once here so that everything downstream --
-    # the pgs-recon command line, the chain plan, the dataset record -- reads
-    # the same pair. Said out loud, because which of the three cases a run is in
-    # is not visible from the command line it was given.
+    # Resolved once so the pgs-recon command, the chain plan and the dataset
+    # record agree. Logged, because the command line doesn't show which case
+    # applied.
     mvs_decimate, decimate_max_error, decimate_max_faces = (
         resolve_decimate_shape(args.mvs_decimate, args.decimate_max_error,
                                args.decimate_max_faces, args.mvg_autoscale))
@@ -1104,10 +834,9 @@ def build_job(args) -> ReconJob:
     pgs_overlay = resolve_overlay(pgs_container, args.overlay_root)
     rt_overlay = resolve_overlay(rt_container, args.overlay_root)
 
-    # Resolve both bands' convert args ahead of time so the metadata reflects
-    # what is actually passed to pgs-convert. The primary's leading curve rolls
-    # off the highlights the tone chain would otherwise clip to pure white;
-    # identity below raw 0.6.
+    # Resolved early so the metadata records what pgs-convert is given. The
+    # primary's leading curve rolls off highlights that would otherwise clip to
+    # white.
     convert_args = _convert_args(
         args.convert_args,
         ['-curves=0,0:0.30,0.30:0.60,0.60:0.80,0.76:1,0.85',
@@ -1116,13 +845,8 @@ def build_job(args) -> ReconJob:
     ir940_convert_args = _convert_args(args.ir940_convert_args,
                                        IR940_CONVERT_ARGS)
 
-    # pgs-recon arguments shared by every stage. The shape flags are always
-    # passed explicitly: an argument a job leaves out is inherited from the
-    # manifest's `effective_args`, so stating them keeps this script's flags
-    # authoritative rather than whatever the first job happened to record. They
-    # must also agree across jobs -- pgs-recon treats a stage's own arguments
-    # changing as a reason to re-run it, and one aimed at a stage outside this
-    # job's range as a mistake to warn about and ignore.
+    # Shared by every stage, and always explicit: pgs-recon inherits an omitted
+    # argument from its manifest, and re-runs a stage whose arguments changed.
     recon_args = []
     if args.mvg_autoscale:
         recon_args.extend(('--mvg-autoscale', str(args.mvg_marker_size),
@@ -1130,12 +854,8 @@ def build_job(args) -> ReconJob:
     recon_args.append('--mvs-densify' if args.mvs_densify
                       else '--no-mvs-densify')
     recon_args.append('--mvs-refine' if args.mvs_refine else '--no-mvs-refine')
-    # Only when refine is on, which is the one case where it decides anything.
-    # pgs-recon reads --mvs-coarsen inside `if args.mvs_refine`, so against
-    # --no-mvs-refine the value cannot reach the shape -- but stating it there
-    # would be *explicit*, and pgs-recon warns about an explicit --mvs-coarsen
-    # it is going to ignore. Every job of a run states the same --mvs-refine, so
-    # omitting this one cannot leave two jobs disagreeing about it either.
+    # Only with refine on. Otherwise pgs-recon ignores --mvs-coarsen and warns
+    # about it.
     if args.mvs_refine:
         recon_args.append('--mvs-coarsen' if args.mvs_coarsen
                           else '--no-mvs-coarsen')
@@ -1143,17 +863,9 @@ def build_job(args) -> ReconJob:
                       else '--no-mvs-decimate')
     recon_args.extend(('--mvs-smooth', str(MVS_SMOOTH_DEFAULT)))
     recon_args.extend(('--texture-max-size', str(TEXTURE_MAX_SIZE)))
-    # Every decimate argument on every stage job, for the same reason as the
-    # shape flags above: an argument a job leaves out is inherited from the
-    # manifest's `effective_args`, so omitting one would let whichever job ran
-    # first fix it for every resume after it.
-    #
-    # The ratio is the target and the error is the check that rides beside it;
-    # `--decimate-prefer faces` is what keeps them in that order, and is
-    # emitted before the passthrough so `-- --decimate-prefer error` can put
-    # pgs-recon's own precedence back. A zero error budget is how this pipeline
-    # says "no check" -- since alpha.9 that is all a zero means, and the stage
-    # is switched with --mvs-decimate above.
+    # Explicit on every job, like the shape flags above. The ratio is the target
+    # and the error only a check, where 0 means none; `-- --decimate-prefer
+    # error` restores pgs-recon's own order.
     recon_args.extend((DECIMATE_RATIO_FLAG, str(args.decimate_ratio),
                        DECIMATE_ERROR_FLAG, str(decimate_max_error),
                        DECIMATE_FACES_FLAG, str(decimate_max_faces),
@@ -1399,10 +1111,9 @@ def _ply_sample_xyz(path: Path,
             xyz = [names.index(axis) for axis in ('x', 'y', 'z')]
             rgb = ([names.index(c) for c in ('red', 'green', 'blue')]
                    if {'red', 'green', 'blue'} <= set(names) else None)
-            # Stride the whole file rather than take the first `limit`: the
-            # writer emits the rig before the structure and the structure in
-            # track order, so a prefix is a corner of the scene, not a sample
-            # of it.
+            # Stride over the whole file: it lists cameras first and then points
+            # in track order, so the first `limit` lines would be one corner of
+            # the scene.
             stride = max(1, count // limit)
 
             def keep(values) -> bool:
@@ -1614,10 +1325,8 @@ def measure_cheirality(job: ReconJob, logger) -> Dict[str, Any]:
     scene = job.working_dir / relative
     if not scene.is_file():
         return {}
-    # Beside the scene, so the export lands on the same filesystem the stage is
-    # already writing to and inside what `finish` packages -- but removed either
-    # way, because the .ply is tens of megabytes and neither file is evidence
-    # once the numbers are in the record.
+    # Beside the scene, on the same filesystem. Always removed: the .ply is
+    # large, and the numbers are in the record.
     poses_path = scene.parent / 'cheirality_poses.json'
     cloud_path = scene.parent / 'cheirality_cloud.ply'
     try:
@@ -1764,15 +1473,9 @@ def measure_decimation(job: ReconJob, logger) -> Dict[str, Any]:
     faces_out = (report.get('output_mesh') or {}).get('faces')
     deviation = report.get('deviation') or {}
     directions = deviation.get('directions') or {}
-    # Both directions' maxima, because they answer two different questions and only
-    # one is about the deliverable.
-    #
-    # `original_to_decimated` is the gate the budget bounds -- it can see an erased
-    # ridge, but a large value is mostly original geometry with nothing near it
-    # afterwards, i.e. spikes being deleted. `decimated_to_original` is how far the
-    # surface we ship actually moved, and is the number to read against a physical
-    # feature size: a papyrus layer is 150-500 um thick. The two run 4-31x apart
-    # here, so recording only the gate would overstate what decimation did.
+    # Both maxima, because they differ 4-31x. `original_to_decimated` is mostly
+    # deleted spikes; `decimated_to_original` is how far the shipped surface
+    # moved.
     forward = directions.get('original_to_decimated') or {}
     reverse = directions.get('decimated_to_original') or {}
     search = report.get('search') or {}
@@ -1791,27 +1494,17 @@ def measure_decimation(job: ReconJob, logger) -> Dict[str, Any]:
         'decimate_deviation_rms': forward.get('rms'),
         'decimate_rounds': search.get('rounds'),
         'decimate_bound': search.get('bound'),
-        # The search's own terms, which `rounds` alone cannot be read against.
-        #
-        # `quadric_error` is the threshold this run converged at, and the one number a
-        # later run of the same object wants -- the seed for `-- --decimate-quadric-seed`.
-        # It has always been in the report, but the report goes into intermediate.tar.gz,
-        # so closing that loop off a published dataset used to mean untarring.
-        #
-        # `stop` says *why* the search stopped probing, which is what makes the round
-        # count answerable: six rounds is a converged search or a --decimate-min-gain
-        # early stop, and those want opposite adjustments. `max_rounds` lets `rounds` be
-        # compared against the cap without knowing pgs-decimate's default.
+        # `quadric_error` can seed a later run (`-- --decimate-quadric-seed`).
+        # `stop` says why the search ended, and `max_rounds` is the cap to read
+        # `rounds` against.
         'decimate_quadric_error': search.get('quadric_error'),
         'decimate_search_stop': search.get('stop'),
         'decimate_max_rounds': search.get('max_rounds'),
         'decimate_min_gain': search.get('min_gain'),
         'decimate_quadric_seed': search.get('quadric_seed'),
         'decimate_pass_through': report.get('pass_through'),
-        # Only ever true under `--decimate-prefer faces`, which is how
-        # pgs-decimate says a face cap won and the distance it promised was not
-        # honoured. Recorded so that can never be mistaken for a run that met
-        # its budget.
+        # True only when the face target won and the deviation budget was
+        # missed.
         'decimate_budget_exceeded': report.get('budget_exceeded'),
         'decimate_face_budget_met': report.get('face_budget_met'),
         'decimate_elapsed_s': report.get('elapsed_s'),
@@ -1824,10 +1517,8 @@ def measure_decimation(job: ReconJob, logger) -> Dict[str, Any]:
                 f'{_mm(budget)} budget '
                 f'[{search.get("rounds", "?")} round(s), '
                 f'{search.get("bound", "unknown bound")}]')
-    # Said out loud rather than left to the record, because these two are what
-    # an operator reading `pipeline/logs/` after a batch is actually asking:
-    # whether the search stopped because it was done or because something
-    # stopped it, and what to seed the next run of this object with.
+    # Logged because it's what someone reading a batch's logs wants: why the
+    # search stopped, and what to seed the next run with.
     if search.get('stop'):
         logger.info(f'decimation: search ended, {search["stop"]}')
     if search.get('quadric_error') is not None:
@@ -1841,10 +1532,8 @@ def measure_decimation(job: ReconJob, logger) -> Dict[str, Any]:
     logger.info(f'decimation: delivered surface within '
                 f'{_mm(reverse.get("max"))} of the original everywhere, RMS '
                 f'{_mm(forward.get("rms"))}')
-    # A budget that bought nothing is the answer for a mesh whose cheapest
-    # collapse already exceeds it, and pgs-decimate exits 0 on it by design --
-    # but it is also what a budget set too tight looks like, and this pipeline
-    # pays a whole stage job for it either way.
+    # pgs-decimate exits 0 when the budget allows no reduction. That can be
+    # correct, or mean the budget is too tight, so say it.
     if report.get('pass_through'):
         logger.warning(f'decimation removed no faces: {report.get("reason")}')
     return measured
@@ -1932,11 +1621,9 @@ def build_initial_metadata(job: ReconJob, stage: Optional[str]):
         # is always TEXTURE_MAX_SIZE, so an override splits the two atlases.
         'texture_max_size': effective_int_arg(job.recon_args,
                                               '--texture-max-size'),
-        # As resolved, not as passed: `mvs_decimate` is False on an unscaled
-        # run that stated no budget even though --mvs-decimate defaults on,
-        # and a 0 budget means that bound was not in effect. What decimation
-        # *achieved* is measured separately, in `measurements` (see
-        # measure_decimation).
+        # As resolved, not as passed: an unscaled run with no stated budget
+        # isn't decimated, and 0 means no limit. What was achieved goes in
+        # `measurements`.
         'mvs_decimate': job.mvs_decimate,
         'decimate_ratio': args.decimate_ratio,
         'decimate_max_error': job.decimate_max_error,
@@ -2036,13 +1723,8 @@ def stage_calibrate(job: ReconJob, stage: ReconStage, first: str, last: str,
         cheirality = solve_with_cheirality_gate(job, stage, first, last,
                                                 logger)
 
-    # Measured, not requested, so these go in `measurements` rather than beside
-    # the flags that asked for them. main() writes the record once we return.
-    #
-    # The cheirality figures are the gate's own, recorded on the runs it passes
-    # as well as the ones it stops: how often a scan has to be re-solved, and
-    # how close a solve that was accepted came to the threshold, are questions
-    # only a batch of records can answer.
+    # Measured, so not with the parameters. The cheirality figures are recorded
+    # on passing runs too, to show how often scans need re-solving.
     pipeline_meta.record_measurements(metadata, {
         **cheirality,
         **measure_match_retention(job, logger),
@@ -2075,15 +1757,8 @@ def stage_finish(job: ReconJob, stage: ReconStage, first: str, last: str,
     working_dir = job.working_dir
     job_name = job.job_name
 
-    # The remaining reconstruction steps orient/center the mesh against the
-    # SfM scene, reorder its texture, and retexture from the IR940 band. Heavy
-    # intermediates stay in mvs/; the human-facing meshes are written straight
-    # to the dataset root (with their .mtl + texture) so we never rename an OBJ
-    # and orphan its material references. pgs-retexture writes its scratch into
-    # mvg/ and mvs/ prefixed by the stem of its -o, so it can't clobber the
-    # recon SfM data. (-o is what pins that stem: left to default it is the
-    # modality input's name plus the capture, which would put the scratch and
-    # the sidecar under `jpg_ir940_c1`.)
+    # Orient, reorder and retexture the mesh. Meshes are written straight to the
+    # dataset root, because renaming an OBJ would orphan its materials.
     recon_mesh = working_dir / 'mvs' / f'{job_name}.obj'
     suffix = 'gp' if args.ground_plane_removal else 'cc'
     filtered_mesh = working_dir / 'mvs' / f'{job_name}_0_{suffix}.obj'
@@ -2116,15 +1791,8 @@ def stage_finish(job: ReconJob, stage: ReconStage, first: str, last: str,
             pipeline_meta.record_measurements(
                 metadata, measure_decimation(job, logger))
 
-        # Both filters take --filter-cc-area, and both otherwise default to keeping the
-        # single largest component -- wrong for a tray of separately mounted fragments,
-        # where the survivors are legitimately several components (see
-        # COMPONENT_AREA_CM2). Stated on either branch, so the two paths cannot disagree.
-        #
-        # Nothing downstream minds a multi-component mesh: pgs-sfm-orient takes its frame
-        # from the SfM scene, pgs-retexture projects per face, and rt_reorder_texture
-        # leaves the gaps unwritten. What does change is the orthographic reorder's
-        # sampling frame, derived from the bounding box of everything kept.
+        # Both filters default to keeping only the largest component, which is
+        # wrong for a tray of separate fragments, so both get --filter-cc-area.
         if not _done(logger, job, 'mesh filtering', filtered_mesh):
             cc_flags = ['--filter-cc-area', str(args.filter_cc_area)]
             if args.ground_plane_removal:
@@ -2135,15 +1803,9 @@ def stage_finish(job: ReconJob, stage: ReconStage, first: str, last: str,
                         gp_flags.extend(('--scale', str(args.gp_scale)))
                     gp_flags.extend(('--distance-threshold',
                                      str(args.gp_threshold)))
-                    # Unconditional, and not exposed as a pipeline option:
-                    # what it drops is the bed's own fiducial squares, which
-                    # every capture on this bed carries and none of which is
-                    # ever wanted. Nothing real can sit under the bed, so on a
-                    # capture that somehow has no recesses the flag finds
-                    # nothing rather than costing anything. It has no
-                    # counterpart on the branch below -- pgs-filter-small-
-                    # components fits no ground surface, so it has no side of
-                    # the bed to test against and keeps shipping the islands.
+                    # Always on: it drops the bed's fiducial recesses, and
+                    # nothing real sits below the bed. The other branch fits no
+                    # ground surface, so it can't.
                     gp_flags.append('--drop-below-ground')
                     run_pgs(job, [
                         'pgs-remove-ground-plane',
@@ -2188,16 +1850,9 @@ def stage_finish(job: ReconJob, stage: ReconStage, first: str, last: str,
                 ])
             _mark_done(job, centered_mesh)
 
-        # Reorder the centered mesh texture. The depth map ships as a deliverable; the
-        # position map is kept as an archived intermediate.
-        #
-        # --orientation canonical because the mesh reaching here is canonically oriented
-        # (pgs-sfm-orient, above) and reorder would otherwise take its frame from an OBB
-        # whose axis signs follow no convention -- mirrored, on our scans. It resolves
-        # that discrete ambiguity only; the image plane stays parallel to the mesh's base
-        # plane. It does constrain the rest of this call: the default sampling origin and
-        # ray march both carry it, and rt_reorder_texture refuses combinations that would
-        # undo it.
+        # --orientation canonical because the default frame's axis signs follow
+        # no convention and came out mirrored on our scans. It also limits which
+        # other options rt_reorder_texture accepts.
         if not _done(logger, job, 'texture reordering', reordered_mesh,
                      depth_map, position_map):
             with step(logger, 'reordering mesh texture'):
@@ -2211,10 +1866,8 @@ def stage_finish(job: ReconJob, stage: ReconStage, first: str, last: str,
                 ], container=job.rt_container, overlay=job.rt_overlay)
             _mark_done(job, reordered_mesh)
 
-        # Convert just the IR940 band, with its own enhancements. pgs-convert
-        # copies the scan's metadata.json into the output (with the format it
-        # wrote), so jpg_ir940/ is itself a PGS scan directory -- which is what
-        # the retexture below needs it to be.
+        # pgs-convert copies the scan's metadata.json into its output, which
+        # makes jpg_ir940/ the PGS scan directory the retexture below needs.
         if not _done(logger, job, 'IR940 image conversion', job.ir940_dir):
             _clear(job.ir940_dir)
             with step(logger, 'converting IR940 images to jpg '
@@ -2228,17 +1881,9 @@ def stage_finish(job: ReconJob, stage: ReconStage, first: str, last: str,
                 ])
             _mark_done(job, job.ir940_dir)
 
-        # Retexture the centered mesh from the IR940 band. --sfm-transform re-expresses
-        # the rig poses into the centered mesh frame.
-        #
-        # -i is a scan directory, not a bag of images: pgs-recon 2.0 reads its
-        # metadata.json for the prefix and format, then takes the capture --capture
-        # names. That capture would be inferred here, jpg_ir940/ holding exactly one, but
-        # it is stated anyway so a change to the conversion filter fails against this
-        # line rather than quietly texturing from whatever else is there.
-        #
-        # Every camera the capture and the solve share is textured from, which is 2.0's
-        # doing; --camera-index would narrow that set and nothing here wants it narrowed.
+        # --sfm-transform moves the camera poses into the centered mesh frame.
+        # --capture is stated, though it could be inferred, so a change to the
+        # conversion filter fails here.
         if not _done(logger, job, 'IR940 retexture', ir940_mesh):
             with step(logger, 'retexturing mesh from IR940'):
                 run_pgs(job, [
@@ -2254,26 +1899,17 @@ def stage_finish(job: ReconJob, stage: ReconStage, first: str, last: str,
                 ])
             _mark_done(job, ir940_mesh)
 
-    # Lift pgs-recon's per-stage timings and memory peaks into our record before
-    # its manifest is packaged away. With one pgs-recon stage per job, these are
-    # real per-stage peaks rather than a whole-run high-water mark, which is what
-    # makes them usable for re-sizing the stage jobs.
+    # Copied before the manifest is packaged away. With one pgs-recon stage per
+    # job these are true per-stage peaks, usable for re-sizing.
     recon_stats = pipeline_meta.recon_stage_stats(working_dir)
     if recon_stats:
         logger.info(f'recording stats for {len(recon_stats)} recon stage(s)')
         metadata['environment']['recon_stages'] = recon_stats
         pipeline_meta.write_metadata(working_dir, metadata)
 
-    # Package the intermediates, then delete what was packaged. Written to a .part
-    # file and renamed, because a killed tar otherwise leaves a truncated
-    # intermediate.tar.gz that exists -- which the guard above would skip and
-    # finalize() would hash and ship. The deletes are separate (rather than tar
-    # --remove-files) so the one destructive step is re-runnable: GNU tar deletes
-    # members as it goes, so an interrupted run had eaten its own inputs.
-    #
-    # pgs-recon's manifest and the config it wrote go in beside the directories they
-    # describe, and out with them: nothing reads either once the reconstruction is
-    # packaged. Our own dataset record is a different file and stays.
+    # Written to .part and renamed, so a killed tar can't leave a truncated
+    # archive that looks finished. Deleting is separate from tar's
+    # --remove-files so this can be re-run safely.
     recon_manifest = pipeline_meta.find_recon_manifest(working_dir)
     if not archive.exists():
         if recon_manifest is None:
@@ -2299,21 +1935,9 @@ def stage_finish(job: ReconJob, stage: ReconStage, first: str, last: str,
             if recon_manifest is not None:
                 recon_manifest.unlink(missing_ok=True)
 
-    # Reorder the IR940 texture into a single ortho image. The retexture above
-    # answers with a projective multi-chart atlas, which is a fine mesh texture
-    # and no kind of picture; this is the 940 band as a flat image, and what the
-    # web ladder is built from downstream.
-    #
-    # --orientation canonical for its own sake, not to match the colour reorder:
-    # the default obb frame takes its axis signs from a bounding box that follows
-    # no convention, so the same object comes out rotated or mirrored from one
-    # scan to the next. Sampling is left at the default --sampling-mode auto,
-    # which takes the scale from the atlas pgs-retexture packed -- the density
-    # the 940 band was captured at, and no reason to resample off it here.
-    #
-    # It reads only the mesh and its atlas, both of which survive packaging, so
-    # it sits outside the archive guard beside the depth preview -- a resumed
-    # job that already packaged can still backfill it.
+    # The 940 band as one flat image, for the web ladder. --orientation
+    # canonical keeps it from coming out rotated or mirrored between scans.
+    # Outside the archive guard, so a resumed job can backfill it.
     if not _done(logger, job, 'IR940 texture reorder', ir940_ortho):
         with step(logger, 'reordering IR940 texture'):
             run_container([
@@ -2347,10 +1971,8 @@ def stage_finish(job: ReconJob, stage: ReconStage, first: str, last: str,
         logger.info('outputs already hashed by an earlier attempt')
         outputs = metadata.get('outputs') or {}
     else:
-        # Each mesh's `.mtl` and texture pages go in beside it. They publish
-        # either way (the copy is a whole directory), but a capped atlas can
-        # split across several pages, so the record names them rather than
-        # leaving the count to be guessed from the mesh's stem.
+        # Each mesh's `.mtl` and texture pages are listed, since a capped atlas
+        # can span several pages.
         outputs = {
             'final_mesh': pipeline_meta.file_entry(
                 reordered_mesh, working_dir),
@@ -2459,19 +2081,13 @@ def main(args=None):
     log_container(logger, 'registration-toolkit', job.rt_container,
                   job.rt_overlay)
 
-    # Pre-flight the staged dataset before anything is created or any container
-    # runs. Only the first stage reads `dataset_dir` -- the rest work out of the
-    # working directory -- so asking later would reject a chain that is already
-    # past the point where the answer matters. Placed after the logging above so
-    # the failure carries its job context, and before begin_stage()'s mkdir so a
-    # rejected dataset leaves no working directory behind.
+    # Before any directory is created, so a rejected dataset leaves nothing
+    # behind. Only the first stage reads `dataset_dir`.
     if args.stage in (None, FIRST_STAGE):
         problem = pgs_input_problem(job.dataset_dir, RAW_INPUT_GLOBS)
         if problem is not None:
-            # Exiting with the message rather than a bare 1 puts the reason in
-            # the hercdb note as well as the log: report_stage records a string
-            # exit code verbatim, so the DB says *why* this dataset was rejected
-            # without anyone opening the log.
+            # Exit with the message, not a bare 1: report_stage records it, so
+            # hercdb says why the dataset was rejected.
             logger.error(f'unusable input dataset: {problem}')
             sys.exit(f'unusable input dataset: {problem}')
 
@@ -2479,19 +2095,14 @@ def main(args=None):
     logger.info('loading apptainer')
     module('load', *_PROFILE.apptainer_modules)
 
-    # Whether a GPU stage is going to get a GPU, asserted in the header rather
-    # than inferred later from a missing CUDA banner. Probed once per job over
-    # the whole selection: a chain run as one job (no --stage) shares an image
-    # and a node with itself, so the answer cannot differ between its stages.
+    # Log whether a GPU stage really has a GPU. Once per job is enough, since
+    # its stages share an image and a node.
     if any(entry[0].gpu for entry in selected):
         log_gpu_context(job.pgs_container, job.pgs_overlay, logger)
 
     for stage, first, last in selected:
-        # A published dataset means the final stage already ran to completion;
-        # all that can be left is a working directory its cleanup didn't get to.
-        # Under --no-publish that cleanup is the operator's to do: they asked for
-        # the working directory, and finding an earlier run's dataset in the
-        # processed tree is not a reason to delete it out from under them.
+        # Already published, so only cleanup can be left. Under --no-publish the
+        # working directory is the operator's to remove.
         if stage.name == FINAL_STAGE and already_published(job):
             logger.info(f'dataset already published to {job.processed_dir}')
             if args.publish:
@@ -2525,15 +2136,8 @@ if __name__ == '__main__':
     from hercdb_status import report_stage
 
     _args = build_parser().parse_args()
-    # Only the stage that publishes the dataset may report the PGS process
-    # complete; an earlier stage reporting it would mark the whole
-    # reconstruction done with hours of work still to run.
-    #
-    # `label` is which job of the stage this is, recorded in the Process notes on
-    # failure -- the same role `staging`/`archive` play for the transfers. Without
-    # it a five-job chain records `exited 137` and nothing saying whether that was
-    # calibrate or refine, which is the only signal an unattended dispatcher has
-    # for a parked dataset. A whole-pipeline run (no --stage) is labelled `recon`.
+    # Only the publishing stage may report PGS complete. `label` goes in the
+    # failure note, so a parked dataset says which job died.
     with report_stage('PGS', final=_args.stage in (None, FINAL_STAGE),
                       label=_args.stage or 'recon'):
         main(_args)

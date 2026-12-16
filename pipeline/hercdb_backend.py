@@ -67,11 +67,8 @@ from educelab import hercdb
 
 logger = logging.getLogger(__name__)
 
-# Fallback credential file for the REST (`client`) backend. Read directly by
-# both the submitting process (add_backend_args) and the compute-node stage
-# scripts (hercdb_status._report), so HERCDB_TOKEN never has to be forwarded
-# through `sbatch --export=ALL` (which every stage job's environment inherits
-# in full). Must be chmod 600 -- see pipeline/README.md's hercdb section.
+# Credentials for the REST (`client`) backend; must be chmod 600. Stage jobs
+# read it directly, so HERCDB_TOKEN never goes through `sbatch --export=ALL`.
 CLIENT_ENV_PATH = Path.home() / '.hercdb_client.env'
 
 
@@ -187,10 +184,8 @@ class DirectBackend:
         return self._db.get_all_pipeline_summaries()
 
     def get_artifact(self, uuid):
-        # UUID -> {pherc, cornice, pezzo, ...}, or None when the UUID is not
-        # assigned to any artifact. The work-list for a processed-input pipeline
-        # starts from a pipeline's artifact rather than from a scan, so this is
-        # where its output directory name comes from.
+        # UUID -> {pherc, cornice, pezzo, ...}, or None when it isn't assigned
+        # to an artifact.
         return self._db.find_artifact_location_by_uuid(uuid)
 
     # Kept on hercdb's own 0.3.2 methods rather than routed through the pair
@@ -245,10 +240,8 @@ class ClientBackend:
         return _not_found_as_none(self._client.get_subdivisions, pherc)
 
     def get_all_datasets_for_pherc(self, pherc):
-        # The REST resource wraps the artifact list in {pherc, artifacts} (and
-        # HercClient already turns its 404-on-empty into an empty wrapper);
-        # the direct backend returns the bare list. Unwrap so both backends
-        # hand back the same thing.
+        # REST wraps the list in {pherc, artifacts}; the direct backend returns
+        # it bare. Unwrap so both return the same thing.
         res = self._client.get_all_datasets_for_pherc(pherc)
         return (res or {}).get('artifacts', [])
 
@@ -287,20 +280,17 @@ class ClientBackend:
             end_datetime, notes=notes, not_found_codes=(404, 400))
 
     def get_unprocessed_datasets(self, proc_type):
-        # A 404 here would mean the *route* is missing (a pre-0.3.3 server), not
-        # an empty work-list -- an empty list is returned as 200 with []. So this
-        # deliberately does not map 404 to None: a stale server should raise
-        # rather than look like "nothing left to process".
+        # Deliberately doesn't map 404 to None: an empty work-list is a 200, so
+        # a 404 means a pre-0.3.3 server and should raise.
         return self._client.get_unprocessed_datasets(proc_type)
 
     def get_ambiguous_datasets(self, proc_type):
         return self._client.get_ambiguous_datasets(proc_type)
 
     def get_pipelines(self):
-        # Every pipeline, with the artifact each runs FOR. Deliberately not
-        # 404-mapped: an empty database is a 200 with [], so a 404 here means the
-        # route is missing (a stale server) and should raise rather than read as
-        # "no pipelines" -- which would make every artifact look unstarted.
+        # Every pipeline, with the artifact each runs FOR. A 404 raises: it
+        # means a stale server, and reading it as "no pipelines" would make
+        # everything look unstarted.
         return self._client.get_pipelines()
 
     def get_artifact(self, uuid):

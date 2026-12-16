@@ -143,11 +143,9 @@ def main():
                         choices=config.endpoint_names(),
                         help='Recognized name of Globus endpoint')
     parser.add_argument('--label')
-    # Status reporting is opt-in, and off by default, because this script serves
-    # every pipeline that moves data. The uber submitter's transfers are not part
-    # of any one proc_type and must keep reporting nothing; the spectral
-    # pipeline's staging and archive jobs *are* two thirds of its SPEC stage, and
-    # pass these so a failure in either says which one it was.
+    # Off by default, because this script serves every pipeline. A spectral
+    # run's transfers are part of its SPEC stage and pass these, so a failure
+    # says which one it was.
     parser.add_argument('--report-proc-type', default=None,
                         help='hercdb Process type this transfer is part of '
                              '(e.g. SPEC). Enables failure reporting.')
@@ -227,10 +225,9 @@ def _transfer(args, logger):
     now_str = dt.now(tz=tz.utc).strftime('%m/%d/%Y, %H:%M:%S')
     label = args.label or f'Pipeline transfer ({now_str})'
     logger.info(f'building transfer task: {label}')
-    # sync_level='checksum': skips bytes already on scratch, and still repairs
-    # a file a died-partway transfer left truncated, which 'mtime' would skip.
-    # verify_checksum: each file is checksummed on both ends after it lands, so
-    # a SUCCEEDED task means a verified copy.
+    # sync_level='checksum' skips files already there but repairs ones a killed
+    # transfer left truncated. verify_checksum means a SUCCEEDED task is a
+    # verified copy.
     tx = globus_sdk.TransferData(source_endpoint=src['uuid'],
                                  destination_endpoint=dst['uuid'],
                                  label=label, notify_on_succeeded=False,
@@ -270,11 +267,8 @@ def _transfer(args, logger):
         if parent != PurePosixPath('.') and parent not in dst_dirs:
             dst_dirs.append(parent)
 
-    # Create them before submitting: a transfer into a directory that does not
-    # exist fails per-item, hours later, with an error about the item rather than
-    # the tree. Anything but a missing ancestor (a permission error, say) fails
-    # the job here with the API's own message -- the transfer could not have
-    # succeeded either.
+    # Created first: a transfer into a missing directory fails hours later with
+    # a misleading error. Anything but a missing parent fails the job here.
     for rel_dir in dst_dirs:
         try:
             ensure_dst_dir(tc, dst['uuid'], dst_root, rel_dir, logger)

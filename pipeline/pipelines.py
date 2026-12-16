@@ -19,13 +19,9 @@ from common import (PROCESSED_TYPE_PGS, PROCESSED_TYPE_REG,
                     REL_RAW_DIR_PGS, REL_RAW_DIR_SPEC)
 
 
-# hercdb's dataset-type vocabulary, the names `get_datasets_for_educelabid()`
-# resolves on. Spelled here rather than imported from submit_uber_pipeline so
-# this module keeps its one light dependency (`common`); the four processed
-# names are the same strings that module defines, and
-# `tests/test_worklist.py::test_our_descriptors_agree_with_the_submitters`
-# fails if the two ever drift. `Registered` is the odd one -- hercdb names the
-# registration output that way, not `RegistrationProcessed`.
+# hercdb's dataset-type names, repeated here so this module only depends on
+# `common`; a test keeps them in step. Registration's output is `Registered`,
+# not `RegistrationProcessed`.
 DS_TYPE_PGS_RAW = 'PGSRaw'
 DS_TYPE_SPEC_RAW = 'SpectralRaw'
 DS_TYPE_PGS_PROCESSED = 'PGSProcessed'
@@ -99,11 +95,8 @@ SPEC = PipelineKind(
     output_ds_type=DS_TYPE_SPEC_PROCESSED,
 )
 
-# Queued by hand through their own submitters, and unattended by
-# `reg_autoqueue.py` / `web_autoqueue.py` -- which read `inputs` to build the
-# config and `worklist.candidates()` checks hercdb's work-list rows against. Their
-# `inputs` are therefore in `queue_pipeline()`'s own argument order, and carry
-# the same hercdb types the submitters' private `_INPUTS` tables do.
+# REG and WEB `inputs` are in `queue_pipeline()`'s argument order, with the same
+# types as the submitters' `_INPUTS`. The dispatchers build configs from them.
 
 REG = PipelineKind(
     key='reg',
@@ -122,11 +115,8 @@ REG = PipelineKind(
     upstream=('PGS', 'SPEC'),
 )
 
-# `key='web'`, though uber's saved configs spell this stage `prep`. `web` matches
-# WEB / PROCESSED_TYPE_WEB / webify and `prep` matches nothing, but a WEB
-# submitter must accept `prep` as a legacy alias in its stages projection -- an
-# uber config loaded without it finds no stages['web'], defaults the stage to
-# enabled, and silently re-enables a stage the saved run had disabled.
+# Saved uber configs call this stage `prep`. A WEB submitter must accept that
+# name too, or it silently re-enables a stage the saved run had disabled.
 WEB = PipelineKind(
     key='web',
     proc_type='WEB',

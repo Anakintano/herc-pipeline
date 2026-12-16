@@ -78,12 +78,10 @@ def stage_keys(kind: PipelineKind) -> tuple:
 # --------------------------------------------------------------------------
 # the archive gate
 # --------------------------------------------------------------------------
-#
-# A stage's output counts as `completed` only once its archive copy is
-# verified. The producing job reports `archiving`; the archive job verifies the
-# transfer, deletes the scratch copies, then reports `completed`. Deleting
-# before reporting means nothing gated on `completed` can stage into a path
-# that is about to be deleted.
+
+# Output counts as `completed` only once its archive copy is verified: the job
+# reports `archiving`, and the archive job verifies, deletes the scratch copies,
+# then reports `completed`, so nothing stages a path about to be deleted.
 
 ARCHIVE_RECORD_SUFFIX = '.archive.json'
 
@@ -208,11 +206,8 @@ def queue_one(kind: PipelineKind, pipeline_name, inputs, group_title,
         config['use_gpu'] = use_gpu
         config['gpu_partition'] = gpu_partition
 
-    # Project whatever we were handed onto the stages this pipeline has. An uber
-    # config loads here, and its `stages` carries entries nothing below reads --
-    # keeping them would write stages that never ran into the config we save. A
-    # missing stage defaults to enabled, so a config naming only the stage it
-    # wants to change cannot KeyError on the ones it left out.
+    # Keep only the stages this pipeline has, so the saved config doesn't list
+    # stages that never ran. A stage missing from the input defaults to enabled.
     given = kwargs.get('stages') or {}
     config['stages'] = {k: given.get(k, {'enabled': True, 'flags': []})
                         for k in stage_keys(kind)}
@@ -303,10 +298,8 @@ def queue_one(kind: PipelineKind, pipeline_name, inputs, group_title,
         cpu_job_args, layout.log_dir, notes=uber.HARD_KILL_NOTE,
         if_unreported=True)
     if sentinel_id is not None:
-        # Printed like the stages above so the plan table accounts for every id
-        # written to <uber job id>.id -- an unexplained extra id in that file is
-        # exactly what makes an operator distrust the cancel instruction. The
-        # label comes off the descriptor like every other row's.
+        # Printed so every id in <uber job id>.id is accounted for; an
+        # unexplained one makes the cancel instruction look wrong.
         print(f'{sentinel_id: <10}{f"{kind.label} [failed]": <32}')
 
     if not dry_run:

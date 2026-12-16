@@ -178,15 +178,30 @@ def test_without_skip_invalid_one_bad_dataset_stops_the_run(
     assert recorder == []
 
 
-def test_refuses_an_id_that_disagrees_with_its_index(data_root):
+def test_refuses_an_id_that_disagrees_with_its_manifest(data_root):
     dataset = make_dataset(data_root, 'PHerc0010Cr01', group='P.Herc. 10',
                            item='Cr. 1', papyrus='0010', cornice='01')
-    index = dataset / 'voyager' / 'index.json'
-    data = json.loads(index.read_text())
-    data['objects'][0]['id'] = 'PHerc10Cr1'
-    index.write_text(json.dumps(data))
+    manifest = dataset / 'voyager' / 'PHerc0010Cr01' / 'manifest.json'
+    data = json.loads(manifest.read_text())
+    data['id'] = 'PHerc10Cr1'
+    manifest.write_text(json.dumps(data))
     with pytest.raises(SystemExit, match='does not match'):
         pipeline_deploy.read_dataset(dataset, data_root)
+
+
+@pytest.mark.parametrize('index', [
+    {'objects': [{'id': 'PHerc0010Cr01',
+                  'manifest': 'PHerc0010Cr01/manifest.json'}]},
+    [{'title': 'P.Herc. 10', 'subitems': [
+        {'title': 'Cr. 1', 'object': 'PHerc0010Cr01',
+         'manifest': 'PHerc0010Cr01/manifest.json'}]}],
+], ids=['flat (preppy < 1.3)', 'tree (preppy 1.3)'])
+def test_reads_a_dataset_with_either_preppy_index_layout(data_root, index):
+    dataset = make_dataset(data_root, 'PHerc0010Cr01', group='P.Herc. 10',
+                           item='Cr. 1', papyrus='0010', cornice='01')
+    (dataset / 'voyager' / 'index.json').write_text(json.dumps(index))
+    obj = pipeline_deploy.read_dataset(dataset, data_root)
+    assert (obj.object_id, obj.group_title) == ('PHerc0010Cr01', 'P.Herc. 10')
 
 
 def test_refuses_a_manifest_without_exactly_one_default(data_root):

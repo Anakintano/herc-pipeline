@@ -28,13 +28,8 @@ from common import (Layout, PROCESSED_TYPE_SPEC,
                     publish as publish_dataset)
 import metadata as pipeline_meta
 
-# The cluster this job is running on, resolved from $EL_CLUSTER -- which the
-# submitter pinned with cluster.export_cluster() and `sbatch --export=ALL`
-# forwarded. Stage jobs deliberately take no --cluster: the environment is
-# authoritative about the cluster, the submitter is authoritative about paths
-# (it passes --processed-root), so the two cannot disagree. Resolved here as a
-# value rather than read from module constants, which used to snapshot whichever
-# profile was active when `common` was imported.
+# The cluster this job runs on, from the $EL_CLUSTER the submitter pinned. Stage
+# jobs take no --cluster, so they can't disagree with it.
 _PROFILE = load_profile()
 _LAYOUT = Layout(_PROFILE)
 
@@ -76,10 +71,8 @@ ENHANCEMENT_PASSES = [
 # pipeline_webify.py already sizes its expectations off len(ENHANCEMENT_PASSES).
 ENHANCEMENT_SUFFIXES = tuple(p['suffix'] for p in ENHANCEMENT_PASSES)
 
-# Whether the finished dataset is moved out of the working directory into the
-# processed tree. On for every real run; --no-publish is for checking a test
-# enhancement -- comparing passes, retuning an operator list -- without adding a
-# throwaway dataset to the processed tree that nothing will ever read.
+# Whether the dataset is moved into the processed tree. --no-publish is for
+# checking a test enhancement without publishing it.
 PUBLISH_DEFAULT = True
 
 _PUBLISH_FLAG_TOKENS = {'--publish': True, '--no-publish': False}
@@ -166,19 +159,12 @@ def main():
     logger.info(f'node: {SLURM_NODE_NAME}, slurm job id: {SLURM_JOB_ID}')
     log_container(logger, 'spectral-analysis', spec_container, spec_overlay)
 
-    # Pre-flight the staged dataset's internal layout before anything is created
-    # or any container runs. The RGB lookup below is this job's *last* step, so
-    # without this a dataset missing the composite -- or with an empty or
-    # unexpected Flattened/ -- pays for the normalize pass and all four
-    # enhancement passes before exiting 1. Placed after the logging above so the
-    # failure has its job context, and before the first mkdir so a rejected
-    # dataset leaves nothing behind to clean up.
+    # Checked before anything is created: the RGB lookup is the last step, so a
+    # dataset missing it would otherwise pay for every pass first.
     problem = spectral_input_problem(dataset_dir, IR_INPUT_GLOBS)
     if problem is not None:
-        # Exiting with the message rather than a bare 1 puts the reason in the
-        # hercdb note as well as the log: report_stage records a string exit
-        # code verbatim, so the DB says *why* this dataset was rejected without
-        # anyone opening the log.
+        # Exit with the message, not a bare 1: report_stage records it, so
+        # hercdb says why the dataset was rejected.
         logger.error(f'unusable input dataset: {problem}')
         sys.exit(f'unusable input dataset: {problem}')
 
@@ -240,10 +226,8 @@ def main():
             '--', *NORMALIZE_ARGS,
         ], container=spec_container, overlay=spec_overlay)
 
-    # contrast enhancement passes (E1..E4). Input lists are cached on the glob
-    # tuple: every pass shares IR_INPUT_GLOBS today, so Flattened/ is scanned
-    # once instead of once per pass, and a pass that ever takes different inputs
-    # still gets its own scan.
+    # Contrast enhancement passes (E1..E4). Input lists are cached by glob, so
+    # passes that share inputs scan Flattened/ once.
     flattened_dir = dataset_dir / REL_SPEC_FLATTENED_DIR
     input_cache = {}
 
@@ -300,10 +284,8 @@ def main():
     }
     pipeline_meta.finalize(working_dir, job_metadata, outputs)
 
-    # Copy to the processed directory, then drop the working directory.
-    # --no-publish stops here instead: the dataset is finished either way -- the
-    # metadata record was closed above -- it just isn't anywhere anything else
-    # can read, which is the point when you want to look at the passes first.
+    # Copy to the processed directory, then drop the working one. With
+    # --no-publish the finished dataset stays where it was built.
     if args.publish:
         publish_dataset(working_dir, processed_dir, logger)
     else:

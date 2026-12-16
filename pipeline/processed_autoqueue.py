@@ -135,10 +135,8 @@ def main(kind, queue_pipeline, description, ledger_name, heartbeat_name,
         sys.exit('ERROR: hercdb connection/auth check failed.')
 
     candidates = worklist.candidates(kind, backend)
-    # Created before the early returns below, because every path out of here
-    # writes the ledger or the heartbeat -- including the ones that queue
-    # nothing. A healthy "nothing to submit" tick would otherwise drop exactly
-    # the heartbeat that says the schedule is still alive.
+    # Created before any return below, since every path writes the ledger or the
+    # heartbeat, including a tick with nothing to submit.
     if not args.dry_run:
         layout.shared_dir.mkdir(parents=True, exist_ok=True)
     ledger = Ledger(layout.shared_dir / ledger_name, enabled=not args.dry_run)
@@ -147,27 +145,17 @@ def main(kind, queue_pipeline, description, ledger_name, heartbeat_name,
 
     on_cluster = in_flight_pipeline_ids()
     if on_cluster is None:
-        # Sit this one out rather than guess: a candidate stays ready until its
-        # output is published, so proceeding without knowing what is running
-        # would re-submit live work. Checked before the narrowing below, because
-        # an empty set and "could not tell" must not look alike.
+        # Without squeue we can't tell what is running, and going ahead could
+        # submit it twice. Checked before the narrowing below, where "unknown"
+        # would look like "none".
         ledger.append(tick=tick, disposition='tick-skipped',
                       reason='squeue unreadable', work_list=len(candidates))
         sys.exit('ERROR: could not read squeue; skipping this tick rather than '
                  'risk re-submitting work already in flight.')
 
-    # Only *this* pipeline's runs count against its own cap. Every pipeline on
-    # the cluster is named `uber-<id>-<stage>` whatever produced it, so
-    # in_flight_pipeline_ids() cannot tell a registration from a reconstruction
-    # -- and unnarrowed, a recon campaign at 20 in flight leaves a REG
-    # dispatcher capped at 8 with no room, every tick, forever. The ledger is
-    # what makes them separable: it records the id of everything this dispatcher
-    # queued, so intersecting gives this pipeline's own live runs.
-    #
-    # The cost is that a REG someone submitted by hand is not counted, so the
-    # cap can be exceeded by however many of those are running. That is a load
-    # question, not a correctness one: hercdb `attempts` still sees the hand-run
-    # and parks the artifact, so it cannot be submitted twice.
+    # Count only this dispatcher's runs, found through its ledger: job names
+    # don't say which pipeline they belong to, and a recon campaign would
+    # otherwise fill the cap. Hand-submitted runs aren't counted.
     in_flight = on_cluster & set(last_queued.values())
 
     room = max(0, args.max_in_flight - len(in_flight))

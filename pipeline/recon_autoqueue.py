@@ -146,21 +146,17 @@ def main():
         return
 
     candidates = backend.get_unprocessed_datasets(pipelines.PGS.proc_type)
-    # Created here rather than at the submission below, because every path out
-    # of this function writes the ledger or the heartbeat -- including the ones
-    # that queue nothing. A healthy "nothing to submit" tick would otherwise
-    # drop exactly the heartbeat that says the schedule is still alive.
+    # Created before any return below, since every path writes the ledger or the
+    # heartbeat, including a tick with nothing to submit.
     if not args.dry_run:
         layout.shared_dir.mkdir(parents=True, exist_ok=True)
     ledger = Ledger(layout.shared_dir / LEDGER_NAME, enabled=not args.dry_run)
 
     in_flight = in_flight_pipeline_ids()
     if in_flight is None:
-        # Sit this one out rather than guess. Without squeue there is no way to
-        # tell a dataset that is mid-pipeline from one that failed and is due a
-        # retry, and both look identical on the work-list -- so proceeding would
-        # re-submit live work. Nonzero exit and no heartbeat, so a persistent
-        # failure shows up as a stale heartbeat rather than a quiet stall.
+        # Without squeue, a running dataset and a failed one look the same, and
+        # going ahead could submit it twice. Exits nonzero with no heartbeat, so
+        # a lasting failure shows.
         ledger.append(tick=tick, disposition='tick-skipped',
                       reason='squeue unreadable', work_list=len(candidates))
         sys.exit('ERROR: could not read squeue; skipping this tick rather than '

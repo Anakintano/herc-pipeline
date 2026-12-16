@@ -26,7 +26,6 @@ already run this import. Without the guard an environment without the pipeline
 extra fails collection instead of deselecting.
 """
 import json
-from pathlib import Path
 
 import pytest
 

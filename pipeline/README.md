@@ -391,21 +391,33 @@ a mass retraction.
 
 ### Deploy dispatcher
 
-`deploy_autoqueue.py`, driven every six hours by `deploy_dispatch.sh` under
+`deploy_autoqueue.py`, driven every three hours by `deploy_dispatch.sh` under
 scrontab (the install block is in the wrapper), keeps the catalog in step with
 hercdb without an operator. Each tick is a reconciliation. It builds the whole
 desired catalog, one dataset per artifact, diffs that against `deployed.json`,
 and queues a single chain to close all of the gap (`--limit N` caps it): a staging transfer from the archive, then
 `pipeline_deploy.py --skip-invalid` over the batch.
 
-- **Which dataset is a stand-in:** each artifact's newest usable `WebProcessed`
-  dataset, the one the interactive picker would offer first. A curated
-  "primary" dataset from hercdb is meant to replace it, and `wanted()` is the
-  one function that changes when it does.
+- **Only released datasets are public.** A dataset whose `released` flag is off in
+  hercdb is never published. Turning the flag off on a live one replaces it at the
+  next tick with the artifact's newest released dataset. If there is none, or it
+  can't go out that tick, the object is retracted. An older dataset built under a
+  different label (object id) is never used as the replacement, so a relabelled
+  tray that is rebuilt comes down until its new dataset is released. A replacement that fails inside
+  the deploy job leaves the old object live until it reaches the retry cap.
+- **Which dataset is a stand-in:** each artifact's newest usable released
+  `WebProcessed` dataset. A curated "primary" dataset from hercdb is meant to
+  replace it, and `wanted()` is the one function that changes when it does.
 - **One live object per artifact.** A newer dataset normally keeps its object
   id and overwrites the old one in place. If the id changes (a hand-run under
   another name), the old object is retracted in the same run. A deployed object
-  whose artifact no longer has a usable dataset is retracted too.
+  whose artifact no longer has a usable released dataset is retracted too.
+- **Relabelled trays trade ids in one run.** If two trays' labels are swapped in
+  hercdb and both are rebuilt, each new dataset's object id is still live for
+  the other tray. They are published together, each overwriting the other's old
+  object, and never one without the other. A tray whose label changed is not
+  republished until it is rebuilt, since its titles and object id are baked into
+  its webify dataset.
 - **Mass retractions are held.** If a tick would retract more than
   `--max-retract`'s default, or more than a fifth of the live catalog, it
   retracts nothing that tick. It also holds back any replacement that depends on
@@ -414,14 +426,15 @@ and queues a single chain to close all of the gap (`--limit N` caps it): a stagi
   `--retract-file`. Check that list against hercdb, then release it by hand
   with `python3 pipeline_deploy.py --retract-file <that file> --max-retract <n>`.
   After that the next tick finds nothing to hold and deletes the file.
-- **A failed fetch, or an empty list over a live catalog, skips the tick** and
-  exits nonzero rather than reading as "retract everything".
+- **A failed fetch, or no web datasets at all over a live catalog, skips the
+  tick** and exits nonzero rather than reading as "retract everything". If
+  hercdb lists datasets but none are released, the retractions are held instead.
 - **One chain at a time.** A tick that finds its last chain still in squeue does
   nothing, since `deployed.json` hasn't moved yet.
 - **Failures are capped.** A dataset queued `--retry-cap` times (default 3)
   without being published is parked in the ledger until `--retry <path>`, or
   `--retry-all` for every dataset not yet in `deployed.json` at once. Either
-  applies only to the tick it is passed to.
+  applies only to the tick it is passed to. Going live resets a dataset's count.
   `--skip-invalid` keeps one malformed dataset from failing the rest of its
   batch.
 

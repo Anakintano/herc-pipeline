@@ -158,11 +158,9 @@ def edit_cfg(cfg):
             break
 
         elif res in ('a', 'accept'):
-            # This editor bypasses pipeline_from_config() entirely, so it is the
-            # only gate an edited config passes through. Refuse the edit rather
-            # than let a blank object name reach queue_pipeline() -- which queues
-            # one pipeline at a time, so failing there would leave the earlier
-            # pipelines of the batch already in the scheduler.
+            # The only check on an edited config. Refused here because pipelines
+            # queue one at a time, so failing later would leave earlier ones
+            # already submitted.
             try:
                 uber._require_object_name(cfg.get('object_name'),
                                           cfg.get('group_title'))
@@ -303,11 +301,8 @@ def main():
     for c in cfgs:
         if 'stages' not in c.keys():
             c['stages'] = default_stages()
-    # Batch preflight for the object name, over the whole file and before
-    # anything is queued -- queue_pipeline() runs one pipeline at a time, so a
-    # bad entry N would otherwise leave 1..N-1 in the scheduler. Resolving here
-    # (rather than only validating) also means a pre-object-layout config warns
-    # once, and shows its derived object name in the editor.
+    # Check every object name before queueing anything, so a bad entry can't
+    # leave the batch half-submitted. Also fills in names for older configs.
     try:
         for c in cfgs:
             c['object_name'] = uber._require_object_name(

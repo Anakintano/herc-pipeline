@@ -29,7 +29,7 @@ patch component, since a change either moves the shape of the record or is not a
 change to the schema at all. Bump the minor when adding optional fields, the major
 when changing required ones.
 
-Current version is **`"2.1"`**, still unreleased. It adds `software.pipeline.version`
+Current version is **`"2.1"`**. It adds `software.pipeline.version`
 and `pipeline_recon`'s `texture_max_size`; a record at `"2.0"` carries neither, and
 was textured into an uncapped atlas.
 

@@ -67,20 +67,14 @@ import submit_uber_pipeline as uber
 from submit_uber_pipeline import run_batch
 import submit_spectral_pipeline as spectral
 import pipelines
-# The pipeline-agnostic half, extracted to `autoqueue`. Re-imported into this
-# namespace rather than reached through the module, so `spectral_autoqueue.select`
-# and friends still resolve for anything that had them here -- including
-# tests/test_spectral_autoqueue.py, which is unchanged by the move and is the
-# proof it was one. `sp` comes along for the same reason: that suite patches
-# `subprocess.run` through this module's handle on it.
-from autoqueue import (Ledger, as_tray, finish_tick, in_flight_pipeline_ids,
-                       order_candidates, report_ambiguous, report_excluded,
-                       select, sp, submit_one)
+# Imported by name because tests/test_spectral_autoqueue.py uses these, and
+# patches `sp`, through this module.
+from autoqueue import (  # noqa: F401
+    Ledger, as_tray, finish_tick, in_flight_pipeline_ids, order_candidates,
+    report_ambiguous, report_excluded, select, sp, submit_one)
 
-# Conservative starting point, both overridable. The per-tick cap is what an
-# hourly schedule adds; the in-flight cap is what the cluster and Globus see at
-# once and is the one that actually governs load. See the plan's §4a for why
-# hourly ticks with a low per-tick cap beat rarer, larger batches.
+# Conservative defaults, both overridable. The in-flight cap is what limits load
+# on the cluster and Globus.
 DEFAULT_PER_TICK = 4
 DEFAULT_MAX_IN_FLIGHT = 8
 
@@ -151,32 +145,23 @@ def main():
         sys.exit('ERROR: hercdb connection/auth check failed.')
 
     if args.report_ambiguous:
-        # A report, not part of a tick: these are excluded from the work-list by
-        # construction, so an ordinary tick never sees them and would otherwise
-        # never mention them. Queried on request rather than every tick because
-        # it re-runs the same full scan for a set that changes only when the
-        # database does.
+        # Report only. The work-list leaves these out, so a normal tick never
+        # mentions them, and the query is too slow to run every time.
         report_ambiguous(pipelines.SPEC, backend)
         return
 
     candidates = backend.get_unprocessed_spectral_datasets()
-    # Created here rather than alongside the log dir at the submission below,
-    # because the ledger and the heartbeat both live in it and every path out of
-    # this function writes at least one of them -- including the two that queue
-    # nothing. On a first deployment, or after scratch is purged, a healthy
-    # "nothing to submit" tick would otherwise drop exactly the heartbeat that
-    # says the schedule is still alive.
+    # Created before any return below, since every path writes the ledger or the
+    # heartbeat, including a tick with nothing to submit.
     if not args.dry_run:
         layout.shared_dir.mkdir(parents=True, exist_ok=True)
     ledger = Ledger(layout.shared_dir / LEDGER_NAME, enabled=not args.dry_run)
 
     in_flight = in_flight_pipeline_ids()
     if in_flight is None:
-        # Sit this one out rather than guess. Without squeue there is no way to
-        # tell a dataset that is mid-pipeline from one that failed and is due a
-        # retry, and both look identical on the work-list -- so proceeding would
-        # re-submit live work. Nonzero exit and no heartbeat, so a persistent
-        # failure shows up as a stale heartbeat instead of a quiet stall.
+        # Without squeue, a running dataset and a failed one look the same, and
+        # going ahead could submit it twice. Exits nonzero with no heartbeat, so
+        # a lasting failure shows.
         ledger.append(tick=tick, disposition='tick-skipped',
                       reason='squeue unreadable', work_list=len(candidates))
         sys.exit('ERROR: could not read squeue; skipping this tick rather than '

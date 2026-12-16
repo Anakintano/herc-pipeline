@@ -200,16 +200,8 @@ def read_dataset(dataset: Path, data_root: Path) -> WebObject:
         sys.exit(f'ERROR: {dataset.name} has no parameters.processing.object_id '
                  f'(webify older than the object-id change?)')
 
-    index = _load_json(dataset / VOYAGER_DIR / 'index.json', 'catalog index')
-    objects = index.get('objects') or []
-    if len(objects) != 1:
-        sys.exit(f'ERROR: {dataset.name}: expected exactly 1 object in '
-                 f'{VOYAGER_DIR}/index.json, found {len(objects)}')
-    entry = objects[0]
-    if entry.get('id') != object_id:
-        sys.exit(f'ERROR: {dataset.name}: index id {entry.get("id")!r} does not '
-                 f'match the dataset\'s object id {object_id!r}')
-
+    # preppy's own index.json is never published and its layout varies by version,
+    # so the manifest is what the id is checked against.
     manifest_path = dataset / VOYAGER_DIR / object_id / 'manifest.json'
     manifest = _load_json(manifest_path, 'object manifest')
     if manifest.get('id') != object_id:

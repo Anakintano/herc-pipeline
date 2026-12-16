@@ -29,24 +29,14 @@ from common import (Layout, PROCESSED_TYPE_WEB,
 from pipeline_spectral import ENHANCEMENT_PASSES
 import metadata as pipeline_meta
 
-# The cluster this job is running on, resolved from $EL_CLUSTER -- which the
-# submitter pinned with cluster.export_cluster() and `sbatch --export=ALL`
-# forwarded. Stage jobs deliberately take no --cluster: the environment is
-# authoritative about the cluster, the submitter is authoritative about paths
-# (it passes --processed-root), so the two cannot disagree. Resolved here as a
-# value rather than read from module constants, which used to snapshot whichever
-# profile was active when `common` was imported.
+# The cluster this job runs on, from the $EL_CLUSTER the submitter pinned. Stage
+# jobs take no --cluster, so they can't disagree with it.
 _PROFILE = load_profile()
 _LAYOUT = Layout(_PROFILE)
 
-# Hardcoded image-derivative parameters. Recorded in the dataset metadata as
-# part of parameters.processing for forensic transparency.
-#
-# These are web/preview derivatives only; full-resolution, full-bit-depth
-# masters live in the upstream spectral dataset and are distributed separately.
-# 'full' is retained at web quality so the group can share a full-size JPEG with
-# media without pulling the TIFF master. The rest form a small preview ladder:
-# 2048 (lightbox), 1024 (inline embed), 640 (thumbnail).
+# Web previews only; full-depth masters are in the spectral dataset. 'full' is a
+# full-size JPEG for media use; 2048, 1024 and 640 are lightbox, inline and
+# thumbnail sizes.
 IMAGE_RESOLUTIONS = ['full', 2048, 1024, 640]
 IMAGE_QUALITY = 95
 PREPPY_ARGS = ['--keep-tmp']
@@ -64,21 +54,12 @@ IR940_ORTHO_GLOB = '*_IR940_reordered.tif'
 # Credit / copyright line stamped into every object manifest.
 CREDIT = '(c) University of Kentucky. All rights reserved.'
 
-# No-data back-fill color, applied to the default (color) variant only. The
-# spectral and PGS retextures fill unprojected texels with pure black
-# (pgs-retexture --empty-color 0); declaring that as the no-data color makes
-# preppy dilate the nearest chart pixels over those black edges before KTX2
-# encoding, so mipmaps don't bleed black into the atlas. Applied to color alone:
-# on the analytical IR passes (IR1050 FE*, PGS IR940) a legitimately-black texel
-# carries carbon/ink signal that must not be dilated over, so those variants
-# keep their raw atlas.
+# Colour variant only: preppy fills unprojected black texels from their
+# neighbours so mipmaps don't bleed black. In the IR variants, black can be ink.
 RGB_NODATA_FILL = '#000000'
 
-# Whether the finished dataset is moved out of the working directory into the
-# processed tree. On for every real run; --no-publish is for looking at a test
-# build, where what you want -- the glb variants, the object manifest, the JPEG
-# ladder -- is easier to reach where it was made than in the processed tree, and
-# a throwaway derivative set has no business being published at all.
+# Whether the dataset is moved into the processed tree. --no-publish is for
+# looking at a test build where it was made.
 PUBLISH_DEFAULT = True
 
 _PUBLISH_FLAG_TOKENS = {'--publish': True, '--no-publish': False}
@@ -327,14 +308,8 @@ def main():
     )
     pipeline_meta.write_metadata(working_dir, job_metadata)
 
-    # get list of mesh files from processed directory
-    # '*_CIELAB.obj' and not the old '*RGB.obj': registration now also emits an
-    # 8-bit '*_sRGB.obj' convenience mesh, which the old glob would match -- and
-    # with cnt=1 that is a hard failure rather than a wrong pick, but either way
-    # the web derivatives must come off the 16bpc CIELab master. Converting Lab
-    # to sRGB once, here, from full depth is the whole reason this stage exists;
-    # sourcing the already-quantized sRGB atlas would stack a second generation
-    # of loss under preppy's KTX2 encode for no gain.
+    # The 16-bit CIELab master, not the 8-bit '*_sRGB.obj' copy, so colour is
+    # converted once and from full depth.
     cielab_mesh = require_n(reg_dir, '*_CIELAB.obj', logger=logger)
     # Every IR1050 enhancement-pass mesh (FE1..FEn, one per
     # pipeline_spectral.ENHANCEMENT_PASSES entry); each becomes its own variant.
@@ -344,10 +319,8 @@ def main():
     # 940 nm band by the recon/PGS stage) — surfaced as its own variant.
     ir940_mesh = require_n(pgs_dir, '*_IR940.obj', logger=logger)
     rgb_img = require_n(spec_dir, '*_PSC.tif', logger=logger)
-    # 2D image ladder from the spectral dataset: only the 1050 nm IR band (the
-    # meshed wavelength) across its enhancement passes (FE1..FEn). The spectral
-    # 940 nm band is surfaced on the web as a 3D mesh variant (above) and gets
-    # no flat-image ladder; the 940 nm image deployed below is the PGS one.
+    # Flat images of the 1050 nm enhancement passes only. The spectral 940 band
+    # is a 3D variant above; the 940 image deployed below is the PGS one.
     ir_imgs = require_n(spec_dir, '*M1050IR*_FE*.tif',
                         cnt=len(ENHANCEMENT_PASSES), logger=logger)
     # The PGS rig's 940 nm band as a flat image. Optional, and the only input
@@ -377,15 +350,9 @@ def main():
 
     # write preppy batch file
     with step(logger, 'writing prep batch file'):
-        # preppy consumes a flat array of objects, each with a flat variants[]
-        # (one self-contained glb per variant, one manifest per object). The
-        # color and IR meshes are variants of a single object so the viewer
-        # toggles between them with the camera fixed. Color is the default
-        # variant, and keeps the 'rgb' suffix/label it has always had: that is
-        # what it is by the time preppy has encoded it, and the published
-        # variant names are a stable web contract. The id/prefix those names are
-        # built on comes from the dataset name, not the display titles -- see
-        # object_id_from_job_name.
+        # One object with a variant per mesh, so the viewer can switch between
+        # them without moving the camera. Variant names are a public contract.
+        # The id comes from the dataset name; see object_id_from_job_name.
         variants = [
             {
                 'suffix': 'rgb',
@@ -444,10 +411,8 @@ def main():
 
     # Finalize dataset metadata: hash outputs, set complete=true.
     logger.info('finalizing dataset metadata')
-    # Recorded here rather than with the rest of the processing parameters: the
-    # record is opened before the parents are globbed, and this is the one
-    # parameter that is not settled until they have been. It says a missing
-    # IR940 ladder was the parent's age and not a conversion that failed.
+    # Recorded here because it isn't known until the parents are read. False
+    # means the PGS parent predates the image, not that a conversion failed.
     job_metadata['parameters']['processing']['ir940_ortho_ladder'] = (
         ir940_ortho is not None)
     jpg_files = sorted(jpg_dir.glob('*.jpg'))
@@ -460,11 +425,8 @@ def main():
     }
     pipeline_meta.finalize(working_dir, job_metadata, outputs)
 
-    # Copy to the processed directory, then drop the working directory.
-    # --no-publish stops here instead: the dataset is finished either way -- the
-    # metadata record was closed above -- it just isn't anywhere anything else
-    # can read, which is the point when you want to look at the derivatives
-    # before they are published.
+    # Copy to the processed directory, then drop the working one. With
+    # --no-publish the finished dataset stays where it was built.
     if args.publish:
         publish_dataset(working_dir, processed_dir, logger)
     else:

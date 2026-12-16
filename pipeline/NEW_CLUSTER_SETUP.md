@@ -5,7 +5,7 @@ Slurm/HPC cluster. The LCC → ECC migration is the worked example.
 
 ## 1. Python environment
 
-On the login node, in a checkout of this repo:
+On the login node, in a checkout of this repo, with Python 3.10 or newer:
 
 ```shell
 python3 -m venv venv

@@ -17,11 +17,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 SCHEMA_VERSION = '2.1'
 
-# What the pipelines themselves are at: one semver shared by all of them, recorded
-# in every dataset's `software.pipeline.version`, so a corpus can be split by
-# output rather than by reading each record's git commit. Any change to a pipeline
-# is worth weighing for a bump; METADATA_SCHEMA.md says what moves which component
-# and leaves the call to whoever makes the change.
+# One semver shared by all the pipelines, recorded in every dataset's
+# `software.pipeline.version`. METADATA_SCHEMA.md says which changes bump it.
 PIPELINE_VERSION = '2.2.0'
 
 DATASET_TYPE_PGS_RAW = 'pgs_raw'
@@ -35,12 +32,8 @@ _RAW_DATASET_TYPES = {DATASET_TYPE_PGS_RAW, DATASET_TYPE_SPECTRAL_RAW}
 
 METADATA_FILENAME = 'metadata.json'
 
-# pgs-recon's own manifest. 2.0 renamed it off `metadata.json`, which an EduceLab
-# scan directory -- and this pipeline -- already use for something else; the old
-# name is still read (never written) by pgs-recon itself, and still what a
-# reconstruction or an `intermediate.tar.gz` made before 2.0 carries. Everything
-# here reads whichever of the two is present, so an archive from either era
-# resolves.
+# pgs-recon's own manifest. Before 2.0 it was `metadata.json`, so everything
+# here reads whichever of the two is present.
 RECON_MANIFEST_FILENAME = 'pgs-recon.json'
 RECON_MANIFEST_LEGACY_FILENAME = METADATA_FILENAME
 RECON_MANIFEST_NAMES = (RECON_MANIFEST_FILENAME, RECON_MANIFEST_LEGACY_FILENAME)
@@ -222,10 +215,8 @@ def explicit_arg_dests(parser, argv: Sequence[str]) -> List[str]:
     return sorted(seen)
 
 
-# pgs-recon stages that hand an SfM scene down the chain, latest first. The
-# scene the mesh was built from is the one `convert` consumed, so that is the
-# first thing we look for; the rest are fallbacks for a manifest whose convert
-# record predates or postdates the run we care about.
+# pgs-recon stages that pass an SfM scene along, latest first. `convert`
+# consumed the scene the mesh was built from; the rest are fallbacks.
 _SFM_STAGE_ROLES = (('convert', 'inputs'), ('autoscale', 'outputs'),
                     ('robust', 'outputs'), ('sfm', 'outputs'))
 
@@ -337,16 +328,9 @@ def recon_textured_mesh_rel(recon_root: Path) -> Optional[str]:
     return ((stages.get('texture') or {}).get('outputs') or {}).get('mesh')
 
 
-# Per-stage execution facts worth keeping out of the intermediate archive. Copied
-# under pgs-recon's own key names (and its own units — `max_rss_units` says
-# which) so the numbers mean exactly what that tool recorded.
-#
-# The face counts are `coarsen`'s, which records them as stage facts rather than
-# as outputs (pgs-recon ADR 0009). They are that stage's drift canary: the ratio
-# it achieved was only ever observable in `RefineMesh`'s own log, and disabling
-# that pass removes it, so a rig or `--densify-resolution-level` change shows up
-# as `achieved_ratio` moving off 0.375 instead of passing unnoticed. Absent from
-# every other stage's record, and `if k in record` simply skips them there.
+# Per-stage facts kept under pgs-recon's own key names and units. The face
+# counts are only in `coarsen`'s record; `achieved_ratio` moving off 0.375 means
+# the rig or densify level changed.
 _RECON_STAT_KEYS = ('status', 'started', 'finished', 'elapsed_s', 'max_rss',
                     'max_rss_units', 'max_rss_exact',
                     'input_faces', 'target_faces', 'achieved_faces',
@@ -419,10 +403,8 @@ def build_parent_entry(role: str, parent_dir: Path, parent_dataset_type: str,
         'role': role,
         'uuid': extract_parent_uuid(meta, parent_dataset_type),
         'dataset_type': parent_dataset_type,
-        # Data-root-relative for raw and processed parents alike. The two-component
-        # form this used to record would still *work* under the object-scoped
-        # layout -- it would just silently go on saying `PGS/<dataset>`, a path no
-        # longer resolvable from any root.
+        # Relative to the data root, for raw and processed parents alike. A bare
+        # `PGS/<dataset>` can't be resolved under the per-object layout.
         'path': data_relative_path(parent_dir, data_root),
     }
 
@@ -683,14 +665,9 @@ def initial_metadata(
             },
         },
         'outputs': {},
-        # Three categories, and the record needs a name for each: `parameters`
-        # is what was requested, `outputs` is what was produced as fetchable
-        # files, and this is what was *measured* about the result. Without it a
-        # measurement has only two bad homes -- `parameters`, which then stops
-        # answering "what did we ask for", or `outputs`, whose values are all
-        # `file_entry()` shaped and are how downstream pipelines locate
-        # deliverables. Scalars only, keyed by what they measure; the
-        # evidence a ratio came from belongs here too, so it can be re-checked.
+        # What was measured about the result, as opposed to `parameters` (what
+        # was requested) and `outputs` (files). Scalars only, including the
+        # evidence behind any ratio.
         'measurements': {},
     }
 
