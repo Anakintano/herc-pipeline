@@ -514,11 +514,11 @@ worth holding on to:
   predate the `alpha.10` pin, so every container this pipeline already accepts
   takes them.
 
-The one figure in the repo that bears on the resolution is in
-`spectral-selfcal-workplan.md`: the uncapped IR940 atlas allocates 40.3 µm/texel
-against a 39.9 µm/px rig GSD, at 33.6% utilization. **That is about the atlas, not
-about the cap** — the pages hold the same texels — but it is the number to
-re-measure if the split ever turns out to cost utilization.
+The one measurement that bears on the resolution: the uncapped IR940 atlas
+allocates 40.3 µm/texel against a 39.9 µm/px rig GSD, at 33.6% utilization.
+**That is about the atlas, not about the cap** — the pages hold the same texels
+— but it is the number to re-measure if the split ever turns out to cost
+utilization.
 
 ## Cheirality gate
 
