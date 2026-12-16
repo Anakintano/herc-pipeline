@@ -1,0 +1,69 @@
+# Cluster profiles for the Herculaneum processing pipeline.
+#
+# This file ships with the repo and provides the built-in defaults. To add a
+# cluster or override any value, create a user config at
+#   ~/.config/educelab-hpc/clusters.toml
+# (or $XDG_CONFIG_HOME/educelab-hpc/clusters.toml). The user file is merged on
+# top of this one, per cluster, so you only need to specify the keys you change.
+#
+# Select the cluster, highest precedence first, with:
+#   1. the submitters' --cluster flag, e.g. `--cluster ecc` (a one-off override;
+#      it decides the paths as well as the Slurm settings, and the stage jobs it
+#      queues inherit the same cluster)
+#   2. the EL_CLUSTER environment variable, e.g. `export EL_CLUSTER=ecc`
+#   3. the `active` key below
+#
+# Paths: `scratch_dir` and `project_dir` are the two per-cluster roots and may
+# use environment variables ($PROJECT, $PSCRATCH, ...). The pipeline derives:
+#   <scratch_dir>/herculaneum             -> data
+#   <scratch_dir>/herculaneum-processing  -> working / logs / shared
+#   <project_dir>/containers              -> apptainer .sif images
+#   <project_dir>/herc-configs            -> pipeline config files
+# The last two can be relocated independently with the optional `containers_dir`
+# and `configs_dir` keys (absolute, or env-var-expanded). The optional
+# `overlay_dir` key says where `<container-stem>.overlay` files live; unset means
+# the job's working directory.
+#
+# Globus collections: `cluster_endpoint` is the collection over this cluster's
+# scratch filesystem, so a new cluster generally means a new value; the shared
+# `archive_endpoint` defaults to "herc-archive". `stage_endpoint` is where
+# staging reads inputs from and defaults to `archive_endpoint` -- set it only
+# for a sandbox that archives somewhere other than where it reads. All optional,
+# falling back to the defaults in cluster.py.
+
+active = "lcc"
+
+# Where pipeline_deploy.py publishes finished web datasets. Site configuration,
+# so it goes in the user config, and it has no defaults on purpose: a wrong host
+# is a deploy to somewhere nobody looks, and a wrong root is an `rsync --delete`
+# over someone else's files.
+#
+#   [deploy]
+#   data_host    = "user@data.educelab.uky.edu"
+#   data_root    = "/srv/data/herculaneum"      # the catalog root; the web
+#                                               # host's data/ symlinks to it
+#   state_dir    = "$PROJECT/web-deploy"        # optional; default
+#                                               # <project_dir>/web-deploy
+#   ssh_identity = "~/.ssh/id_herc_deploy"      # optional; else the agent's
+
+# University of Kentucky LCC (OpenHPC / Lmod under /opt/ohpc).
+[clusters.lcc]
+scratch_dir       = "$PSCRATCH/seales_uksr"
+project_dir       = "$PROJECT/seales_uksr"
+cpu_account       = "col_seales_uksr"
+gpu_account       = "gol_seales_uksr"
+cpu_partition     = "CAL48M192_L"
+gpu_partition     = "V4V32_SKY32M192_L"
+gpu_gres          = "gpu:1"
+apptainer_modules = ["ccs/singularity"]
+
+# University of Kentucky ECC (Spack-provided apptainer)
+[clusters.ecc]
+scratch_dir       = "$PSCRATCH/cpa232_pherc"
+project_dir       = "$PROJECT/director_educelabstaff"
+cpu_account       = "goe_director_educelabstaff"
+gpu_account       = "goe_director_educelabstaff"
+cpu_partition     = "H4V80_ICE64M512_L"
+gpu_partition     = "H4V80_ICE64M512_L"
+gpu_gres          = "h100:1"
+apptainer_modules = ["ecc/spack/0.23.1", "apptainer/1.3.6-m6hnups"]

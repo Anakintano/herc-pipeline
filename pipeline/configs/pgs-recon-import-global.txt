@@ -1,0 +1,11 @@
+file-type = obj
+import-pgs-scan = True
+describer-method = SIFT
+describer-preset = HIGH
+describer-upright = False
+matching-method = FASTCASCADEHASHINGL2
+mvg-recon-method = global
+mvg-robust = False
+sfm-ba = False
+robust-ba = False
+mvs-densify = true

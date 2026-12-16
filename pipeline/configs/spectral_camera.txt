@@ -1,0 +1,32 @@
+# MegaVision E7 on the spectral table, nominal 120 mm, fixed optical path.
+# Measured over 12 datasets spanning 2022-12-09 .. 2025-10-30; see ADR 0011.
+#   fx = fy   21700.2 +/- 0.24 px (stable to 0.004% over three years)
+#   cx, cy    4000.9, 3591.2 (leave-one-out sd 13.1, 43.8)
+#   k1        consistent with zero
+#
+# The "pose" line is the 4x4 WORLD-TO-CAMERA matrix, so its translation is t and
+# NOT the camera centre: C = -R^T t puts this camera at (-2.67, -2.75, 154.16).
+# It is the generic prior that converged on 12/12 datasets from up to 861 px
+# off. pgs-localize logs the centre it derives, so a misread is visible.
+fx 21700.2
+fy 21700.2
+cx 4000.9
+cy 3591.2
+width 8176
+height 6132
+k1 0
+k2 0
+k3 0
+pose 1 0 0 2.67 0 -1 0 -2.75 0 0 -1 154.16 0 0 0 1
+# The gate on the solved camera-to-scene distance. Here rather than on a command
+# line because it is a property of this rig with the same lifetime as K, and
+# because "pose" already carries the distance -- a caller repeating 154.2 would
+# be keeping a second copy of it, free to drift. Re-measure with K if the table
+# is ever re-set. Override per run with --expected-standoff/--standoff-tolerance.
+#
+# The tolerance is the REVIEW threshold; twice it FAILS, so this reviews beyond
+# 1.5 cm and fails beyond 3.0 cm. Loose on purpose: the solved standoff is rigid
+# to 0.3 mm across the corpus (sd 0.395 cm over a 1.42 cm range) while lateral
+# position floats by 1.7 cm.
+expected_standoff 154.2
+standoff_tolerance 1.5
