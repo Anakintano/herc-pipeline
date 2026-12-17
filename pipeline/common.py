@@ -328,7 +328,7 @@ def processed_rel_dir(object_name: str, type_name: str) -> Path:
 
 
 # TEMPORARY: hercdb used to record raw paths without these roots. It now returns
-# them complete, so raw_dataset_path() can go; see issue #7.
+# them complete, so raw_dataset_path() can go; see issue #3.
 REL_RAW_DIR_PGS = Path('Dailies')
 REL_RAW_DIR_SPEC = Path('Dailies/Spectral')
 
