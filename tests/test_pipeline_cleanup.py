@@ -3,8 +3,6 @@
 This is the one job in the system whose whole purpose is deleting, so most of
 these pin what it *refuses* to do: paths outside the data root, parents of real
 datasets, and -- structurally -- any contact with hercdb.
-
-Skipped when the pipeline extra isn't installed, since it imports educelab-hpc.
 """
 import ast
 import logging
@@ -12,15 +10,9 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
 from conftest import make_layout
 
-try:
-    import pipeline_cleanup
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import pipeline_cleanup
 
 
 @pytest.fixture

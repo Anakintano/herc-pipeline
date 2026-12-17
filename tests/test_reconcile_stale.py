@@ -1,18 +1,8 @@
 """Tests for how reconcile_stale classifies a Process against sacct.
-
-Skipped when the pipeline extra isn't installed.
 """
 from datetime import date
 
-import pytest
-
-pytestmark = pytest.mark.pipeline
-
-try:
-    import reconcile_stale as rs
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import reconcile_stale as rs
 
 PID = 'uber-1a2b3c4d'
 

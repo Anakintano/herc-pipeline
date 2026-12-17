@@ -4,20 +4,10 @@ The pipeline-agnostic half -- ordering, the throttle, the ledger -- is covered b
 `test_spectral_autoqueue.py` against the same `autoqueue` code, so this module
 only pins what is recon-specific: the retry cap's second job and
 that `submit_one` builds a recon config rather than a spectral one.
-
-Skipped when the pipeline extra isn't installed.
 """
-import pytest
-
-pytestmark = pytest.mark.pipeline
-
-try:
-    import autoqueue as aq
-    import pipelines
-    import recon_autoqueue as raq
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import autoqueue as aq
+import pipelines
+import recon_autoqueue as raq
 
 
 def row(path='Dailies/20230222/ds_x', attempts=0, pherc='10'):

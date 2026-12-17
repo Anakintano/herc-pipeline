@@ -20,9 +20,6 @@ The shared selection/naming/recording/headless machinery is uber's, and
 test_spectral_submitter.py already pins it; what is re-tested here is only what
 this submitter passes into it -- the key sets, the uber-config tell (`spec`
 rather than `pgs`), and the recon-specific preflight.
-
-Skipped when the pipeline extra isn't installed, since the modules under test
-import educelab-hpc and friends.
 """
 import argparse
 import json
@@ -32,19 +29,13 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
 from conftest import (FakeBackend, FakeGlobusConfig, FakeSbatch, make_layout,
                       requests_gpu)
 
-try:
-    import metadata as pipeline_meta
-    import pipeline_recon
-    import submit_recon_pipeline as recon
-    import submit_uber_pipeline
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import metadata as pipeline_meta
+import pipeline_recon
+import submit_recon_pipeline as recon
+import submit_uber_pipeline
 
 # The one raw dataset a recon pipeline consumes, as hercdb records it: a path
 # relative to Dailies/ rather than to the data root (see

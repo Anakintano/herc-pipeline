@@ -5,27 +5,19 @@ The pipeline-agnostic half -- ordering, the throttle, the ledger -- is covered b
 artifact a candidate by hercdb (its REG/WEB work-list). So this module pins the one thing
 these two do that the recon and spectral dispatchers do not: build a config with
 several inputs, without touching `autoqueue.submit_one()`.
-
-Skipped when the pipeline extra isn't installed.
 """
 import inspect
 import json
 
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
-try:
-    import autoqueue as aq
-    import pipelines
-    import processed_autoqueue as paq
-    import reg_autoqueue as raq
-    import web_autoqueue as waq
-    import submit_registration_pipeline as reg_submitter
-    import submit_webify_pipeline as web_submitter
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import autoqueue as aq
+import pipelines
+import processed_autoqueue as paq
+import reg_autoqueue as raq
+import web_autoqueue as waq
+import submit_registration_pipeline as reg_submitter
+import submit_webify_pipeline as web_submitter
 
 
 def row(paths, path=None, attempts=0, pherc='37'):

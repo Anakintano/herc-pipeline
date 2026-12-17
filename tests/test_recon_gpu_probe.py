@@ -11,21 +11,10 @@ Only the interpretation is tested. The probe's other half runs `nvidia-smi` and
 pinned down is that each of the four findings maps to the right level and says
 the right thing, and in particular that "links no CUDA runtime" and "could not
 tell" stay distinguishable -- they take opposite fixes.
-
-Skipped when the pipeline extra isn't installed, since the modules under test
-import educelab-hpc and friends.
 """
 import logging
 
-import pytest
-
-pytestmark = pytest.mark.pipeline
-
-try:
-    import common
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import common
 
 
 # A real `ldd` listing from a CUDA build, trimmed to the lines that matter.

@@ -1,7 +1,5 @@
 """Tests for the archive sweep: when it re-queues, when it gives up, and what
 the backfill counts as a dataset.
-
-Skipped when the pipeline extra isn't installed.
 """
 import argparse
 import json
@@ -11,17 +9,11 @@ from datetime import datetime as dt, timedelta, timezone as tz
 
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
 from conftest import FakeSbatch, make_layout
 
-try:
-    import archive_sweep as sw
-    import submit_uber_pipeline
-    from submit_pipeline import write_archive_record
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import archive_sweep as sw
+import submit_uber_pipeline
+from submit_pipeline import write_archive_record
 
 NOW = dt(2026, 10, 7, 12, tzinfo=tz.utc)
 HOUR = timedelta(hours=1)

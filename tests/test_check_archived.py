@@ -1,21 +1,11 @@
 """Tests for check_archived's tree comparison, against a fake TransferClient.
-
-Skipped when the pipeline extra isn't installed, since it imports globus_sdk.
 """
 import json
 from pathlib import PurePosixPath as P
 
-import pytest
-
-pytestmark = pytest.mark.pipeline
-
-try:
-    import globus_sdk
-    import requests
-    import check_archived as ca
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import globus_sdk
+import requests
+import check_archived as ca
 
 OLD = '2026-01-01 00:00:00+00:00'
 

@@ -5,20 +5,9 @@ a normalize pass and four enhancement passes before discovering, at its very las
 step, that the dataset has no RGB composite. The value of the check is entirely
 in *when* it fires, so these pin the cases it must catch -- and, just as
 important, the one it must not.
-
-Skipped when the pipeline extra isn't installed, since `common` imports
-educelab-hpc.
 """
-import pytest
-
-pytestmark = pytest.mark.pipeline
-
-try:
-    from common import (METADATA_FILENAME, REL_SPEC_FLATTENED_DIR,
-                        REL_SPEC_RGB_DIR, spectral_input_problem)
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+from common import (METADATA_FILENAME, REL_SPEC_FLATTENED_DIR,
+                    REL_SPEC_RGB_DIR, spectral_input_problem)
 
 # The wavelengths pipeline_spectral.py globs for (its IR_INPUT_GLOBS). Restated
 # rather than imported: importing the stage script would drag in a cluster

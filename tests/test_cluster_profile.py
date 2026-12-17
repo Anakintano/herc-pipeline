@@ -20,10 +20,6 @@ optional keys are resolved by the loader rather than by each consumer, and
 `export_cluster()` -- the one deliberate side effect, and the only channel a
 submitter has to tell its stage jobs which cluster they are on -- actually
 writes `$EL_CLUSTER`.
-
-`cluster` is stdlib-only (tomllib/tomli), so unlike the other pipeline suites
-this one needs no extras for most of its cases; the subprocess test does, and
-skips on its own.
 """
 import dataclasses
 import os
@@ -35,8 +31,6 @@ from pathlib import Path
 import pytest
 
 import cluster
-
-pytestmark = pytest.mark.pipeline
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PIPELINE_DIR = REPO_ROOT / 'pipeline'
@@ -302,11 +296,6 @@ def test_a_cluster_chosen_after_import_reaches_the_queued_jobs_paths(tmp_path):
     here: a job queued on ecc's partitions that reads and writes lcc's
     filesystem fails hours later, or -- worse -- succeeds against the wrong tree.
     """
-    pytest.importorskip('prompt_toolkit',
-                        reason='pipeline dependencies not installed')
-    pytest.importorskip('educelab.hpc',
-                        reason='pipeline dependencies not installed')
-
     probe = tmp_path / 'probe.py'
     probe.write_text(_IMPORT_ORDER_PROBE)
     # The reg stage refuses to queue without a deployed camera file, and the

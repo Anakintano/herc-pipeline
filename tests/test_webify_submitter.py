@@ -11,26 +11,17 @@ suite pins the processed-dataset rules for two keys; here the third (`reg`,
 recorded by hercdb as `Registered`) has to be staged, passed and recorded
 alongside them, and a trio is what the picker, the preflight and the hercdb
 record all have to agree on.
-
-Skipped when the pipeline extra isn't installed, since the modules under test
-import educelab-hpc and friends.
 """
 import logging
 from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
 from conftest import FakeSbatch, make_layout, requests_gpu
 
-try:
-    import pipeline_webify
-    import submit_webify_pipeline as webify
-    import submit_uber_pipeline
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import pipeline_webify
+import submit_webify_pipeline as webify
+import submit_uber_pipeline
 
 # The three published datasets a webify pipeline consumes, as hercdb records
 # them from 0.3.4 on: a path relative to the *data* root (not to Dailies/, the

@@ -10,22 +10,14 @@ the viewer just 404s an object -- so the ordering is pinned here.
 The validation half is the other reason: this runs unattended over datasets
 nobody looked at, so a malformed one has to stop the run rather than publish a
 half-catalog.
-
-Skipped when the pipeline extra isn't installed, like its sibling suites.
 """
 import json
 from pathlib import Path, PurePosixPath
 
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
-try:
-    import pipeline_deploy
-    from cluster import DeployProfile
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import pipeline_deploy
+from cluster import DeployProfile
 
 
 def make_dataset(data_root: Path, object_id: str, *, group: str, item: str,

@@ -11,22 +11,12 @@ being typed.
 Driven through prompt_toolkit's pipe input rather than by faking `prompt()`,
 because the behaviour under test *is* the key binding: a test that stubbed the
 prompt would pass with Up bound to nothing.
-
-Skipped when the pipeline extra isn't installed, the same as the submitter suites.
 """
-import pytest
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
 
-pytestmark = pytest.mark.pipeline
-
-try:
-    from prompt_toolkit.application import create_app_session
-    from prompt_toolkit.input import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
-
-    import submit_uber_pipeline as uber
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import submit_uber_pipeline as uber
 
 # The keystrokes each test types. UP and CTRL_P are the two spellings of
 # "back"; CR accepts the field as it stands, defaults included.

@@ -6,9 +6,6 @@ It is worth testing precisely because its failure mode is invisible until a
 chain dies hours in -- a stage job asking pgs-recon for a range that isn't part
 of the pipeline, or a dependency that lets a stage start before its inputs
 exist.
-
-Skipped when the pipeline extra isn't installed, since the modules under test
-import educelab-hpc and friends.
 """
 import argparse
 import json
@@ -18,15 +15,9 @@ from types import SimpleNamespace
 
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
-try:
-    import common
-    import pipeline_recon
-    import submit_uber_pipeline
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import common
+import pipeline_recon
+import submit_uber_pipeline
 
 
 def stage_names(plan):

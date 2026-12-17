@@ -7,20 +7,10 @@ double-submission shows up as wasted cluster time days later, not as an error.
 
 The submission machinery itself (the job graph, dependencies, hercdb recording)
 belongs to `queue_pipeline` and is covered by test_spectral_submitter.
-
-Skipped when the pipeline extra isn't installed.
 """
 import json
 
-import pytest
-
-pytestmark = pytest.mark.pipeline
-
-try:
-    import spectral_autoqueue as aq
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import spectral_autoqueue as aq
 
 
 def row(pherc, cornice=None, pezzo=None, path=None, attempts=0,

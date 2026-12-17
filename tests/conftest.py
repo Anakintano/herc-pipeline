@@ -1,13 +1,13 @@
-"""Shared pytest configuration for the acquisition-workflow test suite.
+"""Shared pytest configuration for the test suite.
 
 Home to `FakeSbatch` and `make_layout`, shared by the submitter test
-modules. Nothing here imports the pipeline modules at module scope, so this file
-stays importable when the pipeline extra isn't installed.
+modules.
 """
 
 from pathlib import Path
 
 import pytest
+from prompt_toolkit.application import create_app_session
 
 # Job-name prefix the submitter fixtures queue under (`uber_job_id='uber-test'`).
 UBER_JOB_ID = 'uber-test'
@@ -65,9 +65,6 @@ def make_layout(scratch_dir, name='lcc'):
     submitters refuse to queue a registration without `spectral_camera.txt`
     there. `test_registration_submitter.deploy_camera()` writes to the same
     directory, so it can still take the file away again.
-
-    Imported lazily, like everything else here, so this module stays importable
-    without the pipeline extra.
     """
     from dataclasses import replace
 
@@ -81,12 +78,6 @@ def make_layout(scratch_dir, name='lcc'):
                             configs_dir=configs))
     layout.shared_dir.mkdir(parents=True, exist_ok=True)
     return layout
-
-try:
-    from prompt_toolkit.application import create_app_session
-except ImportError:  # pragma: no cover - prompt_toolkit is a pipeline extra
-    create_app_session = None
-
 
 @pytest.fixture(autouse=True)
 def fresh_prompt_toolkit_session():
@@ -103,9 +94,6 @@ def fresh_prompt_toolkit_session():
 
     Scoping the session to the test makes the cache per-test too.
     """
-    if create_app_session is None:
-        yield
-        return
     with create_app_session():
         yield
 

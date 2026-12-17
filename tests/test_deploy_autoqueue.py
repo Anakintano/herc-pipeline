@@ -3,22 +3,14 @@
 The reconciliation and the retraction hold are pure functions over plain dicts
 and are tested that way; a few whole ticks run through `main()` with the
 cluster, hercdb and Globus faked, to pin what reaches sbatch and the ledger.
-
-Skipped when the pipeline extra isn't installed.
 """
 import json
 
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
-try:
-    import cluster
-    import deploy_autoqueue as daq
-    import submit_uber_pipeline as uber
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import cluster
+import deploy_autoqueue as daq
+import submit_uber_pipeline as uber
 
 from conftest import FakeSbatch, make_layout
 

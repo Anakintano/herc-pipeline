@@ -18,24 +18,12 @@ Two rows carry most of the weight:
   error and a degenerate focal both leave a bit-identical clean residual (a 180
   degree frame error in the source work posted the same 1.741 px held-out rms
   either way), so every other row passes while the camera is wrong.
-
-`pipeline_registration` imports `educelab.hpc` at module scope, hence the
-`pipeline` marker -- and the module-level skip below, which the marker does not
-replace: `-m "not pipeline"` deselects *after* collection, and collection has
-already run this import. Without the guard an environment without the pipeline
-extra fails collection instead of deselecting.
 """
 import json
 
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
-try:
-    import pipeline_registration as reg
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import pipeline_registration as reg
 
 
 def report(gates=None, **overrides) -> dict:

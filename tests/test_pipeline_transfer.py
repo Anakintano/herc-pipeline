@@ -5,23 +5,15 @@ On 2026-08-26 that probe timed out 21 s into an archive job, marking the process
 failed after the reconstruction had already completed and published -- which
 unattended costs ~90 core-hours when the dispatcher re-queues the dataset. These
 pin what is retried and what is not.
-
-Skipped when the pipeline extra isn't installed, since it imports globus_sdk.
 """
 import json
 import logging
 
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
-try:
-    import globus_sdk
-    import requests
-    import pipeline_transfer
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import globus_sdk
+import requests
+import pipeline_transfer
 
 UUIDS = ['src-uuid', 'dst-uuid']
 LOGGER = logging.getLogger('test-pipeline-transfer')

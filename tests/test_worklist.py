@@ -4,21 +4,13 @@ hercdb builds it server-side (0.3.12, #66), and its selection rules are tested
 there. What `worklist.candidates()` has to get right is narrow: ask once, for this
 pipeline's proc_type, and refuse rows whose inputs disagree with `pipelines.py`.
 `newest_usable()`, which `deploy_autoqueue` still uses, is tested here too.
-
-Skipped when the pipeline extra isn't installed.
 """
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
-try:
-    import pipelines
-    import worklist
-    import submit_registration_pipeline as reg_submitter
-    import submit_webify_pipeline as web_submitter
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import pipelines
+import worklist
+import submit_registration_pipeline as reg_submitter
+import submit_webify_pipeline as web_submitter
 
 
 def ds(path, complete=True, date_end='2026-01-01T00:00:00'):

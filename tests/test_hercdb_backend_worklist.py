@@ -6,18 +6,10 @@ using hercdb's 0.3.2 methods and routes rather than the parameterized ones, so
 `spectral_autoqueue.py` keeps working against a server or package that has not
 been upgraded. Both backends were briefly routed the wrong way while writing
 this, which is why it is a test rather than a comment.
-
-Skipped when the pipeline extra isn't installed.
 """
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
-try:
-    import hercdb_backend
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import hercdb_backend
 
 
 class Recorder:

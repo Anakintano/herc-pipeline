@@ -14,8 +14,6 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
 import metadata as pipeline_meta
 
 

@@ -17,9 +17,6 @@ a retry is safe. The uber-config tests sit deliberately next to the ones the
 preflight's uber rejection must not break -- that rejection lives in the loader
 layer precisely so `queue_pipeline()` keeps running the spectral third of an uber
 config the way the tests below say it does.
-
-Skipped when the pipeline extra isn't installed, since the modules under test
-import educelab-hpc and friends.
 """
 import json
 import sys
@@ -27,18 +24,12 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
 from conftest import (FakeBackend, FakeGlobusConfig, FakeSbatch, make_layout,
                       requests_gpu)
 
-try:
-    import pipeline_spectral
-    import submit_spectral_pipeline as spectral
-    import submit_uber_pipeline
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import pipeline_spectral
+import submit_spectral_pipeline as spectral
+import submit_uber_pipeline
 
 # The one raw dataset a spectral pipeline consumes, as hercdb records it: a path
 # relative to Dailies/Spectral/ rather than to the data root (see

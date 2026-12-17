@@ -26,15 +26,9 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
-try:
-    import metadata as pipeline_meta
-    import pipeline_transfer
-    import submit_uber_pipeline as uber
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import metadata as pipeline_meta
+import pipeline_transfer
+import submit_uber_pipeline as uber
 
 import globus_sdk
 

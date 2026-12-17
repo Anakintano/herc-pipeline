@@ -18,25 +18,16 @@ nothing else in the repo enforces them:
   The tell is the record's `type` instead, and the tests below pin that a raw
   scan is refused wherever it is presented: interactively, on reload, and in the
   whole-file preflight.
-
-Skipped when the pipeline extra isn't installed, since the modules under test
-import educelab-hpc and friends.
 """
 from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
 from conftest import FakeSbatch, make_layout, requests_gpu
 
-try:
-    import pipeline_registration
-    import submit_registration_pipeline as registration
-    import submit_uber_pipeline
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import pipeline_registration
+import submit_registration_pipeline as registration
+import submit_uber_pipeline
 
 # The two published datasets a registration pipeline consumes, as hercdb records
 # them from 0.3.4 on: a path relative to the *data* root (not to Dailies/, the

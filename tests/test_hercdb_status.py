@@ -1,16 +1,8 @@
 """Tests for what a job reports on success, and for the archive gate's reports.
-
-Skipped when the pipeline extra isn't installed.
 """
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
-try:
-    import hercdb_status
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import hercdb_status
 
 
 @pytest.fixture

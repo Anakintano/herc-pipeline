@@ -15,8 +15,6 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
 import metadata as pipeline_meta
 
 PIPELINE_DIR = Path(__file__).resolve().parents[1] / 'pipeline'

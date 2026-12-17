@@ -7,19 +7,8 @@ messages instead of allocation spent to discover them: a dataset with no
 with no raw images pays for a whole `pgs-convert` run first. As with the
 spectral pre-flight, the value is entirely in *when* it fires, so these pin the
 cases it must catch and the ones it must not.
-
-Skipped when the pipeline extra isn't installed, since `common` imports
-educelab-hpc.
 """
-import pytest
-
-pytestmark = pytest.mark.pipeline
-
-try:
-    from common import METADATA_FILENAME, pgs_input_problem
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+from common import METADATA_FILENAME, pgs_input_problem
 
 # pipeline_recon.py's RAW_INPUT_GLOBS. Restated rather than imported for the same
 # reason the spectral suite restates its wavelengths: importing the stage script

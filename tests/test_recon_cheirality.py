@@ -10,8 +10,6 @@ Worth testing precisely because it is a *gate*: the expensive failure is not the
 check being wrong about an inverted scene, it is the check being wrong about a
 correct one and burning three solves before killing a good scan. So these pin
 both directions, plus the two ways the measurement can decline to be taken.
-
-Skipped when the pipeline extra isn't installed, like the other pipeline suites.
 """
 import json
 import struct
@@ -19,13 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
-try:
-    import pipeline_recon
-except ImportError as e:  # pragma: no cover - depends on the installed extras
-    pytest.skip(f'pipeline dependencies not installed: {e}',
-                allow_module_level=True)
+import pipeline_recon
 
 
 CALIBRATE = pipeline_recon.RECON_STAGES[0]
