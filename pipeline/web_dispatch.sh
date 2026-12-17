@@ -27,11 +27,11 @@
 #   #SCRON --output=/home/<user>/logs/web-dispatcher.log
 #   #SCRON --open-mode=append
 #   #SCRON --dependency=singleton
-#   */15 * * * * /home/<user>/acquisition-workflow/pipeline/web_dispatch.sh --limit 4 --max-in-flight 8
+#   */15 * * * * /home/<user>/herc-pipeline/pipeline/web_dispatch.sh --limit 4 --max-in-flight 8
 #
 # Both paths must be absolute and written out in full: scrontab ignores user
 # environment variables when expanding a line, so $HOME will not resolve there.
-# (This script does honour $HOME and $WEB_REPO -- it runs as a normal shell.)
+# The script finds its checkout from its own path; $WEB_REPO overrides that.
 # The --output directory has to exist already: Slurm will not create it, and a
 # job that cannot open its log fails with no log to say why.
 #
@@ -66,7 +66,7 @@
 # ($EL_CLUSTER, default `ecc`) -- the scron job is charged for the same cluster it
 # submits pipelines to. Print them with that profile named explicitly:
 #
-#   cd /home/<user>/acquisition-workflow/pipeline && EL_CLUSTER=ecc python3 -c \
+#   cd /home/<user>/herc-pipeline/pipeline && EL_CLUSTER=ecc python3 -c \
 #     "import cluster; p=cluster.load_profile(); print(p.cpu_account, p.cpu_partition)"
 #
 # Both halves matter: the modules import flat, so this only runs from pipeline/,
@@ -106,10 +106,10 @@ if [ -n "$slurm_conf" ]; then
     export SLURM_CONF="$slurm_conf"
 fi
 
-REPO="${WEB_REPO:-$HOME/acquisition-workflow}"
+REPO="${WEB_REPO:-$(cd "$(dirname "$0")/.." && pwd)}"
 cd "$REPO" || { echo "ERROR: no repo at $REPO" >&2; exit 1; }
 
-# Find the venv rather than assume where it is: `pipeline/README.md` documents
+# Find the venv rather than assume where it is: `README.md` documents
 # `python3 -m venv venv` without pinning the directory it is run from, so real
 # checkouts have it both at the top level and inside pipeline/. Guessing wrong
 # here fails at `source` with nothing useful in the log, an hour after the last

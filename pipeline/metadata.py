@@ -19,7 +19,7 @@ SCHEMA_VERSION = '2.1'
 
 # One semver shared by all the pipelines, recorded in every dataset's
 # `software.pipeline.version`. METADATA_SCHEMA.md says which changes bump it.
-PIPELINE_VERSION = '2.2.0'
+PIPELINE_VERSION = '2.2.1'
 
 DATASET_TYPE_PGS_RAW = 'pgs_raw'
 DATASET_TYPE_SPECTRAL_RAW = 'spectral_raw'

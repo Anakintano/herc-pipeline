@@ -16,7 +16,7 @@ A blind retry costs ~90 core-hours, roughly 30x a spectral one, and recon
 failures are overwhelmingly systematic -- no sample square, a missing
 `metadata.json`, an OOM wanting a bigger `--mem` -- rather than transient. Worse,
 a resubmission mints a new pipeline name and therefore a new working directory,
-**throwing away the resumable state** that `pipeline/README.md`'s resume section
+**throwing away the resumable state** that `README.md`'s resume section
 exists to use: the right response to a failed `refine` is to rerun that stage
 against the working directory it left, not to redo the four stages before it.
 So a failure parks the dataset and the ledger records the `uber_job_id` and

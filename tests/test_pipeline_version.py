@@ -13,8 +13,6 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.pipeline
-
 import metadata as pipeline_meta
 
 PIPELINE_DIR = Path(__file__).resolve().parents[1] / 'pipeline'
@@ -56,7 +54,7 @@ def test_every_record_carries_the_shared_pipeline_version():
         invocation_argv=['pipeline_recon.py'], invocation_explicit=[],
         overrides=[], slurm_job_id='1', slurm_node='node1', uber_job_id=None)
 
-    assert record['software']['pipeline']['version'] == '2.2.0'
+    assert record['software']['pipeline']['version'] == '2.2.1'
     assert record['schema_version'] == pipeline_meta.SCHEMA_VERSION
 
 

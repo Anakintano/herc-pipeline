@@ -5,13 +5,13 @@ Slurm/HPC cluster. The LCC → ECC migration is the worked example.
 
 ## 1. Python environment
 
-On the login node, in a checkout of this repo, with Python 3.10 or newer:
+On the login node, in a checkout of this repo at its latest release tag, with Python 3.10 or newer:
 
 ```shell
 python3 -m venv venv
 source venv/bin/activate
 python3 -m pip install -U pip setuptools wheel
-python3 -m pip install -r requirements_pipeline.txt   # in project root
+python3 -m pip install -r requirements.txt
 ```
 
 All three EduceLab dependencies come from PyPI, so the requirements file is all
@@ -19,7 +19,7 @@ you need. Two constraints matter:
 
 - **`educelab-hercdb`** must be `>=0.3.12,<0.4`, with `_hercdb_compat.py`
   independently requiring the same range at runtime. If you see that error the
-  venv is stale — reinstall from `requirements_pipeline.txt`.
+  venv is stale — reinstall from `requirements.txt`.
 - **`educelab-hpc`** must be `>=0.2.2`, which reads `$LMOD_CMD` to find `lmod`
   instead of assuming LCC's OpenHPC path (see section 3).
 

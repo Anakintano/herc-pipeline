@@ -1,7 +1,7 @@
 # Decisions and measurements
 
 Why the pipeline's defaults are what they are, and the evidence behind them. Not
-day-to-day reading: [`README.md`](README.md) is the operational reference. Come
+day-to-day reading: [`README.md`](../README.md) is the operational reference. Come
 here before changing a default, and add to it when a measurement settles
 something.
 

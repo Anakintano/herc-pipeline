@@ -1,6 +1,6 @@
 """Runtime educelab-hercdb version guard.
 
-``requirements_pipeline.txt`` pins a compatible version, but nothing guarantees
+``requirements.txt`` pins a compatible version, but nothing guarantees
 the interpreter actually running these scripts matches it -- a stale venv, a
 site-packages copy shadowing it, or a compute node on a different environment
 all drift silently. This checks the *installed* version at startup so drift
@@ -34,7 +34,7 @@ def check_hercdb_version() -> str:
         sys.exit(
             f"ERROR: educelab-hercdb {installed} is installed, but this script "
             f"requires {SUPPORTED_HERCDB}.\n"
-            "Reinstall from requirements_pipeline.txt (e.g. `python3 -m pip "
-            "install -r requirements_pipeline.txt`) and try again."
+            "Reinstall from requirements.txt (e.g. `python3 -m pip "
+            "install -r requirements.txt`) and try again."
         )
     return installed

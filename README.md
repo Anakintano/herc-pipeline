@@ -7,10 +7,21 @@ run, `pipeline_deploy.py` among them — it takes no submitter, since what it
 publishes is named on its command line.
 
 Design rationale, measurements and the history behind the defaults live in
-[`DECISIONS.md`](DECISIONS.md). Read it before changing a default.
+[`DECISIONS.md`](pipeline/DECISIONS.md). Read it before changing a default.
 
-- [`METADATA_SCHEMA.md`](METADATA_SCHEMA.md) — the `metadata.json` every dataset carries
-- [`NEW_CLUSTER_SETUP.md`](NEW_CLUSTER_SETUP.md) — standing this up on a new cluster
+- [`METADATA_SCHEMA.md`](pipeline/METADATA_SCHEMA.md) — the `metadata.json` every dataset carries
+- [`NEW_CLUSTER_SETUP.md`](pipeline/NEW_CLUSTER_SETUP.md) — standing this up on a new cluster
+
+## Releases
+
+Every version of the pipeline (`PIPELINE_VERSION` in `pipeline/metadata.py`) has a
+matching tag, such as `v2.2.1`, and every dataset records the version that made
+it. Clusters run tagged releases only. To release, bump `PIPELINE_VERSION` in a pull
+request, then tag the merged commit; CI checks that the two match.
+
+Before `2.2.1` the pipeline lived in
+[acquisition-workflow](https://gitlab.com/educelab/acquisition-workflow). The
+`git_commit` in an older dataset's `metadata.json` refers to that repo.
 
 ## Install
 
@@ -18,7 +29,7 @@ Design rationale, measurements and the history behind the defaults live in
 python3 -m venv venv
 source venv/bin/activate
 python3 -m pip install -U pip setuptools wheel
-python3 -m pip install -r requirements_pipeline.txt   # in project root
+python3 -m pip install -r requirements.txt
 ```
 
 ## Usage
@@ -27,6 +38,7 @@ python3 -m pip install -r requirements_pipeline.txt   # in project root
 source venv/bin/activate
 el-globus-login                        # see "Globus" below
 
+cd pipeline                            # the scripts only run from here
 python3 submit_uber_pipeline.py          # everything
 python3 submit_spectral_pipeline.py      # stage, spectral, archive
 python3 submit_recon_pipeline.py         # stage, 3D recon, archive
@@ -42,7 +54,7 @@ prompt stops it cleanly.
 ## Cluster configuration
 
 Accounts, partitions, GPU `gres`, apptainer modules and the scratch/project roots
-live in TOML profiles, not in code. `configs/clusters.toml` ships `lcc` and `ecc`;
+live in TOML profiles, not in code. `pipeline/configs/clusters.toml` ships `lcc` and `ecc`;
 override or add a cluster in `~/.config/educelab-hpc/clusters.toml`, which is
 merged on top per cluster so you only specify what changes.
 
@@ -362,7 +374,7 @@ but left out, with a warning.
 
 **The target lives in a `[deploy]` table** in
 `~/.config/educelab-hpc/clusters.toml` (`data_host`, `data_root`, optionally
-`state_dir` and `ssh_identity`; see the comment in `configs/clusters.toml`).
+`state_dir` and `ssh_identity`; see the comment in `pipeline/configs/clusters.toml`).
 Nothing ships, because a wrong host or root is an `rsync --delete` somewhere
 nobody is looking.
 
@@ -622,7 +634,7 @@ The table lives in `pipeline_recon.py` as `RECON_STAGES`, imported by the
 submitters, so sizing and stage ranges cannot drift apart. `--no-gpu` moves only
 `densify` and `refine` onto the CPU account. Provenance of every figure — and what
 to re-measure before changing one — is in
-[`DECISIONS.md`](DECISIONS.md#stage-sizing).
+[`DECISIONS.md`](pipeline/DECISIONS.md#stage-sizing).
 
 Every stage job logs its elapsed time and peak RSS against what it requested, so
 the next sizing pass reads out of `pipeline/logs/`:
@@ -662,7 +674,7 @@ an out-of-date `.sif` fails on the login node rather than an hour into a job.
 2.0.0 is unreleased, so the pin names a prerelease — semver sorts every prerelease
 below the release, and a plain `>=2.0.0` would refuse all of them. Which alpha
 added what, and which failures each older one produces, is in
-[`DECISIONS.md`](DECISIONS.md#container-version-pins).
+[`DECISIONS.md`](pipeline/DECISIONS.md#container-version-pins).
 
 **`alpha.10` is the bump to be careful about.** Every earlier one fails loudly on
 a flag the container does not have. `alpha.9` still carries a working
@@ -725,7 +737,7 @@ failure, but also what too tight a budget looks like) and
 
 Why the search was abandoned, why `0.3`, why `0.1` cm, why decimation runs before
 ground-plane removal and why it shares the `finish` job are all in
-[`DECISIONS.md`](DECISIONS.md#mesh-budgets).
+[`DECISIONS.md`](pipeline/DECISIONS.md#mesh-budgets).
 
 ### Texture budget
 
@@ -772,11 +784,11 @@ mesh with a `*_final.obj` glob, which a second `_final` stem would make ambiguou
 It is written **after** packaging rather than inside it, since it reads only the
 mesh and its atlas — both of which survive into the dataset — so a job resumed
 past the archive still backfills it. Reconstructions from before pipeline 2.2.0
-have no such image; [`pipeline_webify.py`](pipeline_webify.py) treats it as its one
+have no such image; [`pipeline_webify.py`](pipeline/pipeline_webify.py) treats it as its one
 optional input and ships a shorter image ladder rather than refusing them.
 
 Why the cap is 8192, and what it implies for packaging, is in
-[`DECISIONS.md`](DECISIONS.md#texture-budget).
+[`DECISIONS.md`](pipeline/DECISIONS.md#texture-budget).
 
 ### Ground removal and component filtering
 
@@ -839,7 +851,7 @@ run does not fail the scan: with no solved scene the check logs that it was not
 taken and the range carries on ungated.
 
 The measurements behind the threshold and the retry count are in
-[`DECISIONS.md`](DECISIONS.md#cheirality-gate).
+[`DECISIONS.md`](pipeline/DECISIONS.md#cheirality-gate).
 
 ### Failure sentinel
 
@@ -932,7 +944,7 @@ resubmitted job must carry the same arguments as the rest: pgs-recon treats a
 stage's arguments changing as a reason to re-run that stage, so a change that
 invalidates a stage *before* the job's `--from` is a hard error naming it. Shape
 flags (`--mvs-densify`/`--mvs-coarsen`/`--mvs-refine`) belong on the first job for
-the same reason, and editing `configs/pgs-recon-import-global.txt` mid-chain has
+the same reason, and editing `pipeline/configs/pgs-recon-import-global.txt` mid-chain has
 the same effect. Start over with a new `--name` instead.
 
 ## Spectral registration
@@ -1078,7 +1090,7 @@ the fix is upstream in `pgs_recon/utils/images.py` — pass `subsampling=0` to t
 `imwrite`, or write a lossless format — not anything in this pipeline.
 
 **Web derivatives still come off the CIELab master.**
-[`pipeline_webify.py`](pipeline_webify.py) globs `*_CIELAB.obj` specifically — the
+[`pipeline_webify.py`](pipeline/pipeline_webify.py) globs `*_CIELAB.obj` specifically — the
 old `*RGB.obj` would now match `_sRGB.obj` too — so the Lab→sRGB conversion
 happens once, at full depth, rather than being inherited from an already
 quantized atlas.

@@ -27,7 +27,7 @@
 #   #SCRON --output=/home/<user>/logs/dispatch-all.log
 #   #SCRON --open-mode=append
 #   #SCRON --dependency=singleton
-#   */10 * * * * /home/<user>/acquisition-workflow/pipeline/dispatch_all.sh
+#   */10 * * * * /home/<user>/herc-pipeline/pipeline/dispatch_all.sh
 #
 # The notes in recon_dispatch.sh on absolute paths, the log directory, --time
 # and cancelling a cron job all apply here. --time is four ticks' worth of the

@@ -29,7 +29,7 @@ exactly like "take everything down", so a tick that would retract more than the
 job's own `--max-retract` default, or more than `HOLD_SHARE` of the live
 catalog, publishes as usual but retracts nothing. The held ids go to
 `deploy-autoqueue.held-retractions` in the shared dir for a person to check and
-release by hand (see `pipeline/README.md`).
+release by hand (see `README.md`).
 
 **One deploy at a time.** `deployed.json` only changes when a deploy finishes,
 so while one is queued or running every tick would see the same difference and

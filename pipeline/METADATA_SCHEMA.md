@@ -69,13 +69,15 @@ It is a judgment about the output rather than a rule that follows from the diff,
 so it belongs to whoever is making the change. **If you are an agent working here:
 say which component you think applies and why, and leave the decision to the
 person you are working with.** Bump it in the same commit as the change it
-describes, and add the row below.
+describes, and add the row below. Each version is released as a matching `v` tag,
+and clusters run only tagged releases.
 
 | version | |
 |---|---|
 | `2.0.0` | everything before the field existed. A record with no `version` is 2.0.0 |
 | `2.1.0` | the texture atlas capped at 8192 px on both texturing paths, so a mesh whose atlas exceeds it ships as several texture pages |
 | `2.2.0` | the recon stage reorders the IR940 texture into `*_IR940_reordered.tif`, and webify deploys a JPEG ladder from it when the PGS parent carries one |
+| `2.2.1` | output identical. The pipeline moved to its own repo, `educelab/herc-pipeline` |
 
 ## Top level
 
@@ -169,8 +171,8 @@ automation can parse it.
 
 `pipeline.name` is the script's filename without extension and `pipeline.version`
 is the shared pipeline version above. Git info is the
-`acquisition-workflow` repo's; `git_dirty` is `true` when `git status --porcelain`
-is non-empty, and any field may be `null` if the repo is unavailable. `overlay` is
+`herc-pipeline` repo's, or `acquisition-workflow`'s before `2.2.1`; `git_dirty` is
+`true` when `git status --porcelain` is non-empty, and any field may be `null` if the repo is unavailable. `overlay` is
 `null` when none is in use.
 
 ### `environment`
