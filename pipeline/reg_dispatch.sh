@@ -106,16 +106,20 @@ set -uo pipefail
 # would fail; with no `set -e` here it changes nothing today, and 2>/dev/null
 # just keeps that complaint out of the tick log.
 #
-# SLURM_CONF is carried across, being the one SLURM_* variable that is an input to
-# the *client* rather than context describing this job: where it is set at all --
-# a non-default config location, or the copy a configless node fetched -- squeue
-# and sbatch need it to find slurm.conf, and sweeping it with the rest would make
-# every tick skip on an unreadable queue. A no-op where it was never set.
+# SLURM_CONF and SLURM_CONF_SERVER are carried across: they are inputs to the
+# *client* rather than context describing this job, and tell squeue and sbatch
+# where to find slurm.conf (ECC's login nodes are configless and set only
+# SLURM_CONF_SERVER). Sweeping them would make every tick skip on an unreadable
+# queue. Each is a no-op where it was never set.
 slurm_conf="${SLURM_CONF:-}"
+slurm_conf_server="${SLURM_CONF_SERVER:-}"
 unset ${!SLURM_@} 2>/dev/null || true
 unset ${!SBATCH_@} 2>/dev/null || true
 if [ -n "$slurm_conf" ]; then
     export SLURM_CONF="$slurm_conf"
+fi
+if [ -n "$slurm_conf_server" ]; then
+    export SLURM_CONF_SERVER="$slurm_conf_server"
 fi
 
 REPO="${REG_REPO:-$(cd "$(dirname "$0")/.." && pwd)}"
